@@ -7,17 +7,16 @@ title: Places Track Builder Help
 
 Add `tools.trackbuilder` to a `places` map to edit or create tracks.
 
-## Basic Usage
+## Basic usage
 
 ~~~places
-mapProvider: openfreemap
 query: SELECT * FROM places WHERE path IN ({this.outgoingLinks})
 tools:
   trackbuilder:
     tracks:
-      - "[[Morning Run]]"
+      - "[[Morning Run - Monday]]"
       - "Tracks/Connector.gpx"
-      - "[[Evening Run]]"
+      - "[[Steamtown Evening Run]]"
     name: Weekend route
 ~~~
 
@@ -25,12 +24,12 @@ tools:
 
 ## Settings
 
-| Setting                | Description                                        | Examples                     |
-| ---------------------- | -------------------------------------------------- | ---------------------------- |
-| tracks                 | Ordered list of track notes or files               | `- [[Morning Run - Monday]]` |
-| id                     | Session identity for the draft                     | commute-draft                |
-| name                   | Exported GPX track name and filename               | Lake Loop                    |
-| snapRadiusMeters       | Initial magnet distance in meters                  | 25                           |
-| respectGradeSeparation | Keep bridges, tunnels, layers, and levels separate | true, **false**              |
-| selectableLayers       | List of rendered layer or source-layer names       | transportation               |
+| Setting                | Description                                        | Examples                                      |
+| ---------------------- | -------------------------------------------------- | --------------------------------------------- |
+| tracks                 | Ordered list of track notes or files               | `tracks:`<br>`  - "[[Morning Run - Monday]]"` |
+| id                     | Session identity for the draft                     | commute-draft                                 |
+| name                   | Exported GPX track name and filename               | Lake Loop                                     |
+| snapRadiusMeters       | Initial magnet distance in meters                  | 25                                            |
+| respectGradeSeparation | Keep bridges, tunnels, layers, and levels separate | **false**                                     |
+| selectableLayers       | List of rendered layer or source-layer names       | transportation                                |
 

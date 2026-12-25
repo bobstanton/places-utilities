@@ -22,7 +22,7 @@ export default class PlacesUtilitiesPlugin extends Plugin implements IPlacePlugi
   // Held for help rendering: installed-provider lists resolve per render, not at export time.
   private host?: IPlacesHostServices;
 
-  onload() {
+  override onload() {
     registerPlaceExtensionLifecycle(this);
   }
 
@@ -33,15 +33,15 @@ export default class PlacesUtilitiesPlugin extends Plugin implements IPlacePlugi
     const codeBlockProcessors: NonNullable<IPlacePluginExtensionExports['codeBlockProcessors']> = [
       {
         blockType: 'places-classify-help',
-        processor: (_source: string, el: HTMLElement) => this.renderHelp(el, classifyHelp),
+        processor: (_source, el: HTMLElement) => this.renderHelp(el, classifyHelp),
       },
       {
         blockType: 'places-trackbuilder-help',
-        processor: (_source: string, el: HTMLElement) => this.renderHelp(el, trackbuilderHelp),
+        processor: (_source, el: HTMLElement) => this.renderHelp(el, trackbuilderHelp),
       },
       {
         blockType: 'places-playback-help',
-        processor: (_source: string, el: HTMLElement) => this.renderHelp(el, playbackHelp),
+        processor: (_source, el: HTMLElement) => this.renderHelp(el, playbackHelp),
       },
     ];
 
@@ -49,6 +49,7 @@ export default class PlacesUtilitiesPlugin extends Plugin implements IPlacePlugi
 
     codeBlockProcessors.push({
       blockType: 'places-classify',
+      indexDependencies: { trackKeys: ['track'] },
       processor: (source, el, ctx) => classifyProcessor.processCodeBlock(source, el, ctx),
     });
 

@@ -1,3 +1,5 @@
+import { comparePositions, coordinatesEqual, positionOffset, positionsEqual, sliceLine } from './TrackBuilderControllerSupport';
+import type { TrackFeatureTraceRun } from './TrackBuilderTrace';
 import { DistanceCalculator } from "places-shared/geo";
 import { trackBuilderMetadataAtPosition, type TrackBuilderCoordinate, type TrackBuilderLinePosition, type TrackBuilderPointMetadata, type TrackBuilderSection } from 'places-utilities/core';
 
@@ -11,14 +13,8 @@ export interface TrackBuilderMapSnapMatch<TCandidate> {
   readonly position: TrackBuilderLinePosition;
 }
 
-export interface TrackBuilderMapSnapRun<TCandidate> {
-  readonly candidate: TCandidate;
-  start: TrackBuilderLinePosition;
-  end: TrackBuilderLinePosition;
-}
-
 export interface TrackBuilderMapSnapTrace<TCandidate> {
-  readonly runs: TrackBuilderMapSnapRun<TCandidate>[];
+  readonly runs: TrackFeatureTraceRun<TCandidate>[];
   readonly matchedSampleCount: number;
   readonly sampleCount: number;
   readonly startMatched: boolean;
@@ -40,7 +36,7 @@ export interface TrackBuilderRecordingGap {
 
 // Find timestamp jumps that also moved far enough to represent missing recording geometry.
 export function findTrackBuilderRecordingGaps(section: TrackBuilderSection, minimumElapsedSeconds = 60, minimumDirectDistanceMeters = 100): TrackBuilderRecordingGap[] {
-  const coordinates = section.sourceCoordinates ?? section.coordinates;
+  const coordinates = section.sourceCoordinates;
   const metadata = section.sourcePointMetadata ?? section.pointMetadata;
 
   if (!metadata || metadata.length !== coordinates.length) return [];
@@ -98,7 +94,7 @@ export function traceTrackBuilderMapPath<TCandidate>(
     }
   }
 
-  const runs: TrackBuilderMapSnapRun<TCandidate>[] = [];
+  const runs: TrackFeatureTraceRun<TCandidate>[] = [];
   let matchedSampleCount = 0;
   let startMatched = false;
   let endMatched = false;
@@ -142,7 +138,7 @@ export function replaceTrackBuilderRangeWithMapSections(
 
   if (sectionIndex < 0 || mappedSections.length === 0) return [...sections];
   const section = sections[sectionIndex];
-  const source = section.sourceCoordinates ?? section.coordinates;
+  const source = section.sourceCoordinates;
 
   if (source.length < 2) return [...sections];
 
@@ -213,7 +209,7 @@ export function replaceTrackBuilderRangeWithMapSections(
 
 function applyReplacementMetadata(mapped: TrackBuilderSection[], sourceSection: TrackBuilderSection, start: TrackBuilderLinePosition, end: TrackBuilderLinePosition): void {
   const sourceMetadata = sourceSection.sourcePointMetadata
-    ?? (sourceSection.pointMetadata?.length === (sourceSection.sourceCoordinates ?? sourceSection.coordinates).length
+    ?? (sourceSection.pointMetadata?.length === sourceSection.sourceCoordinates.length
       ? sourceSection.pointMetadata
       : undefined);
 
@@ -279,7 +275,7 @@ export function replaceTrackBuilderRangesWithMapSections(
   const original = sections.find(section => section.id === sectionId);
 
   if (!original || replacements.length === 0) return [...sections];
-  const source = original.sourceCoordinates ?? original.coordinates;
+  const source = original.sourceCoordinates;
   const originalStart = original.startPosition ?? { segmentIndex: 0, t: 0 };
   const originalEnd = original.endPosition ?? { segmentIndex: source.length - 2, t: 1 };
   const forward = comparePositions(originalStart, originalEnd) <= 0;
@@ -341,46 +337,4 @@ function piece(section: TrackBuilderSection, source: readonly TrackBuilderCoordi
     endCoordinateOverride: preserveEnd,
     breakBefore,
   };
-}
-
-function sliceLine(coordinates: readonly TrackBuilderCoordinate[], start: TrackBuilderLinePosition, end: TrackBuilderLinePosition): TrackBuilderCoordinate[] {
-  if (comparePositions(start, end) > 0) return sliceLine(coordinates, end, start).reverse();
-  const result: TrackBuilderCoordinate[] = [interpolateLine(coordinates, start)];
-
-  for (let index = start.segmentIndex + 1; index <= end.segmentIndex; index++) {
-    const coordinate = coordinates[index];
-    const previous = result[result.length - 1];
-
-    if (!coordinatesEqual(previous, coordinate)) result.push(coordinate);
-  }
-
-  const finalCoordinate = interpolateLine(coordinates, end);
-
-  if (!coordinatesEqual(result[result.length - 1], finalCoordinate)) result.push(finalCoordinate);
-
-  return result;
-}
-
-function interpolateLine(coordinates: readonly TrackBuilderCoordinate[], position: TrackBuilderLinePosition): TrackBuilderCoordinate {
-  const index = Math.max(0, Math.min(coordinates.length - 2, position.segmentIndex));
-  const a = coordinates[index];
-  const b = coordinates[index + 1];
-
-  return [a[0] + (b[0] - a[0]) * position.t, a[1] + (b[1] - a[1]) * position.t];
-}
-
-function comparePositions(a: TrackBuilderLinePosition, b: TrackBuilderLinePosition): number {
-  return a.segmentIndex - b.segmentIndex || a.t - b.t;
-}
-
-function positionOffset(position: TrackBuilderLinePosition): number {
-  return position.segmentIndex + position.t;
-}
-
-function positionsEqual(a: TrackBuilderLinePosition, b: TrackBuilderLinePosition): boolean {
-  return a.segmentIndex === b.segmentIndex && Math.abs(a.t - b.t) < 1e-9;
-}
-
-function coordinatesEqual(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): boolean {
-  return Math.abs(a[0] - b[0]) < 1e-9 && Math.abs(a[1] - b[1]) < 1e-9;
 }

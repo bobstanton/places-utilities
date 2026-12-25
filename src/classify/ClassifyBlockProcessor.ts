@@ -1,25 +1,26 @@
-import { App, MarkdownPostProcessorContext, TFile, normalizePath } from "obsidian";
+import type { ExtensionBlockInput } from 'places-shared/settings';
+import { App, MarkdownPostProcessorContext, TFile } from "obsidian";
+import { renameNote } from "places-shared/obsidian/utils";
 import { formatKmInSystem, formatMetersInSystem, meters, UnitsSystem } from "places-shared/units";
-import { HostMapSurfaceHandle, IPlacesHostServices, resolveHostMapConfig } from "places-shared/obsidian/services";
-import { ITrackMatchService, MatchedWay, TrackMatchCosting, type ApiUsageOrigin } from "places-shared/services";
+import { IPlacesHostServices, resolveHostMapConfig } from "places-shared/obsidian/services";
+import { ITrackMatchService, MatchedWay, TrackMatchCosting, type ApiUsageOrigin, type PortableMapSurfaceHandle } from "places-shared/services";
 import { CodeBlockReader, IPlacesExtensionHostSettings, type ResolvedMapConfig, parseBoolean, parseShortDistanceAsMeters } from "places-shared/settings";
 import { createMapRenderPlan, resolveCameraIntent, type MapRenderPlan } from "places-shared/render";
 import { TrackData } from "places-shared/geo";
 import { buildTrackPreviewPlace, MapPlace } from "places-shared/overlay";
 import { createFloatingRefreshButton, createLoadingIndicator, renderHoverPlaceholder, RenderStalenessGuard } from "places-shared/obsidian/ui";
-import { Utilities, getErrorMessage, renderErrorWithHelp, logger as rootLogger } from "places-shared/utils";
+import { Utilities, getErrorMessage, isOneOf, renderErrorWithHelp, logger as rootLogger } from "places-shared/utils";
 import { detectRouteType, getRouteTypeLabel, RouteTypeResult } from "./RouteTypeDetector";
 import { containmentQueryPoints } from "./TrackKeyPoints";
 import { OverpassTrackService } from "./OverpassTrackService";
 import { TrackMatchRequestCache } from "./TrackMatchRequestCache";
 import { ClassifyMapControls } from "./ClassifyMapControls";
 import { composeSequenceName, defaultSelectionIds, namesAreSimilar, pickDestination, routeSuffixLabel, wayId, ROUTE_SUFFIX_ID, DATE_PREFIX_ID, SequenceItem } from "./NameComposer";
-import { CandidateKind, CANDIDATE_KIND_ICONS, FeatureCandidate } from "./ClassifyTypes";
+import { CANDIDATE_KINDS, CandidateKind, DiscoveredFeature, FeatureCandidate } from "./ClassifyTypes";
+import { resolveMarkerIcon } from "places-shared/map";
 const logger = rootLogger.scope("places-classify");
 
 const DEFAULT_CORRIDOR_RADIUS_METERS = 100;
-// Cap on nearby (non-containing) features shown as chips; corridors through towns return dozens of shops.
-const MAX_NEARBY_FEATURES = 20;
 const TRACK_COLOR = "#3b82f6";
 const WAY_COLOR = "#8b5cf6";
 
@@ -78,8 +79,7 @@ const selectionByBlock = new Map<string, BlockSelectionState>();
 
 // A refresh can restart processing while a previous run is still awaiting API
 // results; the superseded run must not touch the element after it was emptied.
-// Only the run holding the current token may mutate the DOM.
-const latestRunByElement = new WeakMap<HTMLElement, symbol>();
+const latestRunByElement = new WeakMap<HTMLElement, RenderStalenessGuard>();
 
 export class ClassifyBlockProcessor {
   private overpassService = new OverpassTrackService();
@@ -90,38 +90,26 @@ export class ClassifyBlockProcessor {
     return this.mainSettings.units;
   }
 
-  async processCodeBlock(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext, refreshMatch = false): Promise<void> {
+  async processCodeBlock(source: ExtensionBlockInput, el: HTMLElement, ctx: MarkdownPostProcessorContext, refreshMatch = false): Promise<void> {
     if (renderHoverPlaceholder(el, "🏷️ Classify preview not available in hover")) return;
-
-    createFloatingRefreshButton({
-      ctx,
-      buttonContainer: el.createDiv("places-floating-buttons"),
-      ariaLabel: "Reclassify track",
-      onRefresh: async () => {
-        this.host.maps.disposeMapSurfaces(el);
-        el.empty();
-
-        await this.processCodeBlock(source, el, ctx, true);
-      },
-      onError: error => logger.error("Reclassify track failed:", error),
-    });
 
     const stalenessGuard = new RenderStalenessGuard(el);
 
     ctx.addChild(stalenessGuard);
-    const runToken = Symbol("classify-run");
-
-    latestRunByElement.set(el, runToken);
-    const isStale = () => stalenessGuard.superseded || latestRunByElement.get(el) !== runToken;
+    latestRunByElement.get(el)?.unload();
+    latestRunByElement.set(el, stalenessGuard);
+    const isStale = () => stalenessGuard.superseded;
 
     let settings: ClassifyBlockSettings;
     let trackInput: string;
-    const loading = createLoadingIndicator(el, "Loading track...");
+    const loading = createLoadingIndicator(el);
+
+    stalenessGuard.register(loading.remove);
 
     let trackData: TrackData;
 
     try {
-      settings = this.parseSettings(source);
+      settings = this.parseSettings(source.settings);
       trackInput = settings.track || `"${ctx.sourcePath}"`;
       trackData = await this.host.tracks.loadTrackFromPath(trackInput, ctx.sourcePath, { skipCache: true });
       if (isStale()) return;
@@ -131,19 +119,27 @@ export class ClassifyBlockProcessor {
       }
     } catch (error) {
       if (isStale()) return;
-      loading.remove();
       logger.error("Classification failed:", error);
       renderErrorWithHelp(el, { icon: "⚠️", title: "Classification failed", message: getErrorMessage(error) });
 
       return;
+    } finally {
+      loading.remove();
     }
 
-    loading.remove();
+    this.host.maps.disposeMapSurfaces(el);
+    el.empty();
+    createFloatingRefreshButton({
+      ctx,
+      buttonContainer: el.createDiv("places-floating-buttons"),
+      ariaLabel: "Reclassify track",
+      onRefresh: () => this.processCodeBlock(source, el, ctx, true),
+      onError: error => logger.error("Reclassify track failed:", error),
+    });
     this.renderProgressive(el, ctx, settings, trackInput, trackData, isStale, refreshMatch);
   }
 
-  private parseSettings(source: string): ClassifyBlockSettings {
-    const block = new CodeBlockReader(source);
+  private parseSettings(block: CodeBlockReader): ClassifyBlockSettings {
     const costing = block.text('costing')?.trim().toLowerCase();
 
     const featureErrors: string[] = [];
@@ -151,15 +147,14 @@ export class ClassifyBlockProcessor {
     const rawFeatures = block.text('features')?.trim();
 
     if (rawFeatures) {
-      const validKinds = Object.keys(CANDIDATE_KIND_ICONS) as CandidateKind[];
       const requested = rawFeatures.split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
-      const unknown = requested.filter(part => !validKinds.includes(part as CandidateKind));
+      const unknown = requested.filter(part => !isOneOf(CANDIDATE_KINDS, part));
 
       if (unknown.length > 0) {
-        featureErrors.push(`Unknown feature kind${unknown.length > 1 ? 's' : ''} ${unknown.map(k => `"${k}"`).join(', ')}. Available: ${validKinds.join(', ')}.`);
+        featureErrors.push(`Unknown feature kind${unknown.length > 1 ? 's' : ''} ${unknown.map(k => `"${k}"`).join(', ')}. Available: ${CANDIDATE_KINDS.join(', ')}.`);
       }
 
-      const known = requested.filter((part): part is CandidateKind => validKinds.includes(part as CandidateKind));
+      const known = requested.filter(part => isOneOf(CANDIDATE_KINDS, part));
 
       if (known.length > 0) features = new Set(known);
     }
@@ -180,16 +175,17 @@ export class ClassifyBlockProcessor {
   }
 
   private resolveMatchService(requested: string | undefined, origin: ApiUsageOrigin): { service?: ITrackMatchService; name?: string; error?: string } {
-    const providerName = requested ?? "valhalla";
-    const service = this.host.trackMatch.get(providerName, origin);
+    const installed = this.host.trackMatch.getNames();
+    const providerName = requested ?? installed.find(name => this.host.trackMatch.get(name, origin)?.isAvailable());
+    const service = providerName ? this.host.trackMatch.get(providerName, origin) : undefined;
 
-    if (service?.isAvailable()) return { service, name: providerName };
-    const available = this.host.trackMatch.getNames();
+    if (providerName && service?.isAvailable()) return { service, name: providerName };
+    if (installed.length === 0) return { error: "No track match service is installed." };
 
     return {
-      error: available.length > 0
-        ? `Unknown track match provider "${providerName}". Available: ${available.join(", ")}`
-        : "No track match service is installed.",
+      error: requested
+        ? `Unknown track match provider "${requested}". Available: ${installed.join(", ")}`
+        : `No installed track match service is ready: ${installed.join(", ")}. Check its settings.`,
     };
   }
 
@@ -225,8 +221,7 @@ export class ClassifyBlockProcessor {
       const nearby = corridor
         .filter(f => !containingNames.has(f.name.toLowerCase()))
         .filter(f => !ways.some(w => namesAreSimilar(w.name, f.name)))
-        .sort((a, b) => a.distanceMeters - b.distanceMeters)
-        .slice(0, MAX_NEARBY_FEATURES);
+        .sort((a, b) => a.distanceMeters - b.distanceMeters);
 
       visibleFeatureCache = [...containing, ...nearby];
 
@@ -259,39 +254,42 @@ export class ClassifyBlockProcessor {
     const mapControlsEl = settings.showMap ? container.createDiv({ cls: "places-classify-map-controls" }) : null;
     const mapWrap: HTMLElement | null = settings.showMap ? container.createDiv({ cls: "places-classify-map-wrap" }) : null;
 
-    const { config: mapConfig } = resolveHostMapConfig(this.host, {
-      mapProvider: settings.mapProvider,
-      height: settings.height,
-      width: settings.width,
-      showLabels: false,
-      track: { defaultVisibility: "visible", directionArrows: false, outline: false, colorBy: "none" },
-      poiDiscovery: false,
-      ...(settings.style ? { style: settings.style } : {}),
-    }, 1);
+    const preparePreview = () => {
+      const { config: mapConfig } = resolveHostMapConfig(this.host, {
+        mapProvider: settings.mapProvider,
+        height: settings.height,
+        width: settings.width,
+        showLabels: false,
+        track: { defaultVisibility: "visible", directionArrows: false, outline: false, colorBy: "none" },
+        poiDiscovery: false,
+        ...(settings.style ? { style: settings.style } : {}),
+      }, 1);
 
-    const previewTrack = buildTrackPreviewPlace({
-      name: trackData.metadata.name ?? "Track",
-      icon: "📍",
-      coordinates: trackData.points.map(p => [p.longitude, p.latitude]),
-      color: TRACK_COLOR,
-      lineStyle: "solid",
-    });
-    const styleTrack = (opacity: number): MapPlace => ({
-      ...previewTrack,
-      overlay: {
-        ...previewTrack.overlay!,
-        style: { ...previewTrack.overlay!.style, weight: 3, opacity },
-        geojson: {
-          ...previewTrack.overlay!.geojson,
-          features: previewTrack.overlay!.geojson.features.map(feature => ({
-            ...feature,
-            properties: { ...feature.properties, 'stroke-width': 3, 'stroke-opacity': opacity },
-          })),
+      const previewTrack = buildTrackPreviewPlace({
+        name: trackData.metadata.name ?? "Track",
+        icon: resolveMarkerIcon(),
+        coordinates: trackData.points.map(p => [p.longitude, p.latitude]),
+        color: TRACK_COLOR,
+        lineStyle: "solid",
+      });
+      const styleTrack = (opacity: number): MapPlace => ({
+        ...previewTrack,
+        overlay: {
+          ...previewTrack.overlay!,
+          style: { ...previewTrack.overlay!.style, weight: 3, opacity },
+          geojson: {
+            ...previewTrack.overlay!.geojson,
+            features: previewTrack.overlay!.geojson.features.map(feature => ({
+              ...feature,
+              properties: { ...feature.properties, 'stroke-width': 3, 'stroke-opacity': opacity },
+            })),
+          },
         },
-      },
-    });
-    const trackPlace = styleTrack(0.9);
-    const fadedTrackPlace = styleTrack(0.6);
+      });
+
+      return { mapConfig, trackPlace: styleTrack(0.9), fadedTrackPlace: styleTrack(0.6) };
+    };
+    const preview = mapWrap ? preparePreview() : null;
 
     const featurePlaces = (features: FeatureCandidate[]): MapPlace[] => features.map(f => ({
       id: f.id,
@@ -299,7 +297,7 @@ export class ClassifyBlockProcessor {
       longitude: f.longitude,
       name: f.name,
       icon: f.icon,
-      subtitle: f.containsTrack ? `${KIND_LABELS[f.kind]} · contains route` : `${KIND_LABELS[f.kind]} · ${formatMetersInSystem(meters(f.distanceMeters), this.units)} from track`,
+      subtitle: f.containsTrack ? `${KIND_LABELS[f.kind]}, contains route` : `${KIND_LABELS[f.kind]}, ${formatMetersInSystem(meters(f.distanceMeters), this.units)} from track`,
     }));
 
     const wayPlaces = (): MapPlace[] => ways.filter(way => wayId(way) === mapControls?.inspectedWayId && way.segments?.some(segment => segment.length > 1)).map(way => {
@@ -317,7 +315,7 @@ export class ClassifyBlockProcessor {
         name: way.name,
         icon: way.use === 'ferry' ? "⛴️" : "〰️",
         markerEnabled: false,
-        subtitle: [kindLabel, way.surface, percent !== undefined ? `${percent}% of track` : undefined].filter(Boolean).join(' · '),
+        subtitle: [kindLabel, way.surface, percent !== undefined ? `${percent}% of track` : undefined].filter(Boolean).join(', '),
         trackDefaultVisibility: 'visible',
         overlay: {
           geojson: {
@@ -334,7 +332,8 @@ export class ClassifyBlockProcessor {
     });
 
     const pushMapPlaces = async () => {
-      if (!mapWrap || isStale()) return;
+      if (!preview || isStale()) return;
+      const { mapConfig, trackPlace, fadedTrackPlace } = preview;
       const surface = await mapReady;
 
       if (!surface || isStale()) return;
@@ -351,14 +350,14 @@ export class ClassifyBlockProcessor {
       }
     };
 
-    const mapReady: Promise<HostMapSurfaceHandle | null> = mapWrap
+    const mapReady: Promise<PortableMapSurfaceHandle | null> = mapWrap && preview
       ? this.host.maps.renderMapSurface({
         host: mapWrap,
         mapContainerClass: "places-classify-map",
         height: settings.height,
         providerName: settings.mapProvider,
         ctx,
-        renderPlan: this.mapPlan(ctx, mapConfig, [trackPlace]),
+        renderPlan: this.mapPlan(ctx, preview.mapConfig, [preview.trackPlace]),
         isStale,
       })
       : Promise.resolve(null);
@@ -381,7 +380,7 @@ export class ClassifyBlockProcessor {
         !waysPending && match.name ? `${ways.length} named ways (${match.name})` : undefined,
       ].filter((part): part is string => Boolean(part));
 
-      metaEl.setText(metaParts.join(" · "));
+      metaEl.setText(metaParts.join(", "));
 
       if (redrawChips) this.renderChips(chipsEl, ways, features, routeType, state, dateLabel, Number(trackData.metrics.distance), waysPending, featuresPending, () => refresh(false), mapControls);
     };
@@ -417,10 +416,15 @@ export class ClassifyBlockProcessor {
       })
       : Promise.resolve();
 
-    const allowedKind = (f: FeatureCandidate) => !settings.features || settings.features.has(f.kind);
+    const allowedKind = (f: DiscoveredFeature) => !settings.features || settings.features.has(f.kind);
     const featuresPromise = this.overpassService.queryTrackContext(coordinates, settings.radiusMeters, containmentQueryPoints(trackData.points), origin).then(async context => {
-      corridor = context.corridor.filter(allowedKind);
-      containing = context.containing.filter(allowedKind);
+      const withIcon = (f: DiscoveredFeature): FeatureCandidate => ({
+        ...f,
+        icon: this.host.placeNotes?.resolveIcon({ kind: 'poi', name: f.name, class: f.kind, lat: f.latitude, lng: f.longitude, sourcePath: ctx.sourcePath }) ?? resolveMarkerIcon(),
+      });
+
+      corridor = context.corridor.filter(allowedKind).map(withIcon);
+      containing = context.containing.filter(allowedKind).map(withIcon);
       visibleFeatureCache = null;
 
       await pushMapPlaces();
@@ -489,18 +493,10 @@ export class ClassifyBlockProcessor {
       return;
     }
 
-    const parentPath = file.parent && file.parent.path !== "/" ? `${file.parent.path}/` : "";
-    const newPath = normalizePath(`${parentPath}${sanitized}.md`);
-
-    if (this.app.vault.getAbstractFileByPath(newPath)) {
-      renderErrorWithHelp(status, { icon: "⚠️", title: "Rename unavailable", message: `A note named "${sanitized}" already exists.` });
-
-      return;
-    }
-
     try {
-      await this.app.fileManager.renameFile(file, newPath);
-      status.createDiv({ cls: "places-action-status is-success", text: `Renamed note to "${sanitized}".` });
+      const path = await renameNote(this.app, file, sanitized);
+
+      status.createDiv({ cls: "places-action-status is-success", text: `Renamed note to "${path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/, "")}".` });
     } catch (error) {
       logger.error("Rename failed:", error);
       renderErrorWithHelp(status, { icon: "⚠️", title: "Rename failed", message: getErrorMessage(error) });
@@ -541,7 +537,7 @@ export class ClassifyBlockProcessor {
         icon: way.use === 'ferry' ? "⛴️" : "〰️",
         name: way.name,
         fraction: wayFraction(way, index),
-        detail: way.use === 'ferry' ? `ferry route · ${trackPercent(way)}% of track` : `${trackPercent(way)}% of track`,
+        detail: way.use === 'ferry' ? `ferry route, ${trackPercent(way)}% of track` : `${trackPercent(way)}% of track`,
         inspectable: way.segments?.some(segment => segment.length > 1),
       })),
       ...features.map(f => ({
@@ -562,21 +558,6 @@ export class ClassifyBlockProcessor {
 
     if (dateLabel) {
       chips.unshift({ id: DATE_PREFIX_ID, icon: "📅", name: dateLabel, fraction: Number.NEGATIVE_INFINITY, detail: "track date" });
-    }
-
-    const addPending = (text: string) => {
-      const pending = chipsEl.createSpan({ cls: "places-classify-chip-pending" });
-
-      pending.createSpan({ cls: "places-loading-spinner-sm" });
-      pending.createSpan({ text });
-    };
-
-    if (waysPending) {
-      addPending("Loading trails & roads");
-    }
-
-    if (featuresPending) {
-      addPending("Loading features");
     }
 
     if (chips.length === 0 && !waysPending && !featuresPending) {

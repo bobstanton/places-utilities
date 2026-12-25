@@ -1,25 +1,25 @@
+import { defaultExample } from "places-shared/services";
 import { CodeBlockDefinition, CodeBlockHighlightConfig } from "places-shared/obsidian/services";
-import { QUERY_PARAMETER_NESTED_KEYS } from "places-shared/settings";
 
 export const ALL_CODE_BLOCK_DEFINITIONS: CodeBlockDefinition[] = [
   {
     type: "places-playback-help",
-    description: "Help for MapLibre route playback.",
+    description: "Playback controls and camera settings for a track.",
     parameters: []
   },
   {
     type: "places-classify",
     description: "Suggest a name for a track from the trails it follows and the map features near it.",
     parameters: [
-      { name: "track", description: "Track note or file to classify. Defaults to the current note.", values: "[[Lake Scranton Weekend Run]]" },
-      { name: "matchProvider", description: "Track match service for trail/road names.", values: "**valhalla**, any installed track-match provider" },
+      { name: "track", description: "Path to scan for road and trail names", values: "[[Lake Scranton Weekend Run]]" },
+      { name: "matchProvider", description: "Matching service for trail and road names", values: { provider: "trackMatch" } },
       { name: "costing", description: "Travel profile for track matching", values: { choices: ["pedestrian", "bicycle", "auto"], default: "pedestrian" } },
       { name: "radius", description: "Corridor distance for nearby feature discovery (m/ft)", values: { examples: ["100", "50", "200"], default: "100" } },
-      { name: "features", description: "Feature kinds considered as name candidates; omit for all.", values: { examples: ["peak", "water", "waterfall", "viewpoint", "park", "campground", "store", "restaurant", "landmark", "island"] } },
-      { name: "height", values: "**400px**, 300px, 500px" },
-      { name: "width", values: "**100%**, 800px" },
-      { name: "mapProvider", values: "any installed map provider" },
-      { name: "style", values: "varies by provider" },
+      { name: "features", description: "Feature types to consider when naming the track", values: { examples: ["peak", "water", "waterfall", "viewpoint", "park", "campground", "store", "restaurant", "landmark", "island"] } },
+      { name: "height", description: "Vertical space reserved for the block in CSS units", values: defaultExample("400px") },
+      { name: "width", description: "Horizontal space reserved for the block in CSS units", values: defaultExample("100%") },
+      { name: "mapProvider", description: "Source of the base map", values: { provider: "map" } },
+      { name: "style", description: "Base map theme from the selected provider", values: "streets" },
       { name: "showMap", description: "Show the track map with candidate markers", values: { choices: ["true", "false"], default: "true" } }
     ]
   }
@@ -39,8 +39,8 @@ export const ALL_HIGHLIGHT_CONFIGS: CodeBlockHighlightConfig[] = [
     },
     nestedKeys: {
       tools: [
-        { name: 'trackbuilder', description: 'Interactive MapLibre track editing' },
-        { name: 'playback', description: 'MapLibre route playback and follow camera' },
+        { name: 'trackbuilder', description: 'Edit tracks on the map' },
+        { name: 'playback', description: 'Play a route on the map' },
       ],
       trackbuilder: [
         { name: 'id', description: 'Session identity for the draft' },
@@ -51,11 +51,11 @@ export const ALL_HIGHLIGHT_CONFIGS: CodeBlockHighlightConfig[] = [
         { name: 'selectableLayers', description: 'Rendered layer IDs or source-layer names that can be selected' },
       ],
       playback: [
-        { name: 'track', description: 'Track note or file to play; omit to select a rendered track by clicking it' },
+        { name: 'track', description: 'Track note or file to play on the map' },
         { name: 'duration', description: 'Playback duration; complete point timestamps preserve relative pace' },
         { name: 'loop', description: 'Restart automatically at the end' },
         { name: 'autoplay', description: 'Begin playback when the map is ready' },
-        { name: 'camera', description: "Follow the playback position or preserve the camera" },
+        { name: 'camera', description: 'Camera behavior during playback', defaultValue: 'follow' },
         { name: 'pitch', description: 'Follow-camera pitch from 0 to 85 degrees' },
         { name: 'zoom', description: 'Optional fixed follow-camera zoom' },
         { name: 'lookAhead', description: 'Bearing look-ahead distance in meters' },
@@ -73,11 +73,24 @@ export const ALL_HIGHLIGHT_CONFIGS: CodeBlockHighlightConfig[] = [
   },
   {
     blockType: 'places-classify',
+    valueDetails: {
+      features: {
+        peak: 'Mountain summits',
+        water: 'Lakes and other bodies of water',
+        waterfall: 'Drops along rivers and streams',
+        viewpoint: 'Scenic overlooks',
+        park: 'Public recreation areas',
+        campground: 'Sites for overnight camping',
+        store: 'Shops along the route',
+        restaurant: 'Places to stop for a meal',
+        landmark: 'Notable sites along the route',
+        island: 'Land surrounded by water',
+      },
+    },
     validKeys: ['track', 'matchProvider', 'costing', 'radius', 'features', 'height', 'width', 'mapProvider', 'style', 'showMap', 'queryParameters'],
     knownValues: {
       type: ['string', 'enum'],
       control: ['text', 'combobox', 'dropdown', 'custom'],
     },
-    nestedKeys: { queryParameters: QUERY_PARAMETER_NESTED_KEYS },
   }
 ];

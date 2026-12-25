@@ -1,3 +1,4 @@
+import type { TrackBuilderScreenPoint } from './TrackBuilderDirectEndpoints';
 import type { TrackBuilderCoordinate, TrackBuilderLinePosition, TrackBuilderSection } from 'places-utilities/core';
 
 export function sectionLogData(section: TrackBuilderSection): Record<string, unknown> {
@@ -28,7 +29,7 @@ export function sectionLogSummary(section: TrackBuilderSection): Record<string, 
     startPosition: section.startPosition,
     endPosition: section.endPosition,
     coordinateCount: section.coordinates.length,
-    sourceCoordinateCount: section.sourceCoordinates?.length,
+    sourceCoordinateCount: section.sourceCoordinates.length,
     breakBefore: section.breakBefore,
   };
 }
@@ -49,13 +50,13 @@ export function sliceLine(coordinates: readonly TrackBuilderCoordinate[], start:
     const coordinate = coordinates[index];
     const previous = result[result.length - 1];
 
-    if (previous[0] !== coordinate[0] || previous[1] !== coordinate[1]) result.push(coordinate);
+    if (!coordinatesEqual(previous, coordinate)) result.push(coordinate);
   }
 
   const finalCoordinate = interpolateLine(coordinates, end);
   const previous = result[result.length - 1];
 
-  if (previous[0] !== finalCoordinate[0] || previous[1] !== finalCoordinate[1]) result.push(finalCoordinate);
+  if (!coordinatesEqual(previous, finalCoordinate)) result.push(finalCoordinate);
 
   return result;
 }
@@ -65,9 +66,74 @@ export function comparePositions(a: TrackBuilderLinePosition, b: TrackBuilderLin
 }
 
 export function positionsEqual(a: TrackBuilderLinePosition, b: TrackBuilderLinePosition): boolean {
-  return Math.abs((a.segmentIndex + a.t) - (b.segmentIndex + b.t)) < 1e-9;
+  return Math.abs(positionOffset(a) - positionOffset(b)) < 1e-9;
 }
 
 export function coordinateDistanceSquared(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): number {
   return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+}
+
+export function coordinatesEqual(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): boolean {
+  return Math.abs(a[0] - b[0]) < 1e-9 && Math.abs(a[1] - b[1]) < 1e-9;
+}
+
+export function positionOffset(position: TrackBuilderLinePosition): number {
+  return position.segmentIndex + position.t;
+}
+
+export function projectSegment(anchor: TrackBuilderScreenPoint, points: readonly TrackBuilderScreenPoint[], index: number) {
+  const a = points[index];
+  const b = points[index + 1];
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const denominator = dx * dx + dy * dy;
+  const t = denominator === 0 ? 0 : Math.max(0, Math.min(1, ((anchor[0] - a[0]) * dx + (anchor[1] - a[1]) * dy) / denominator));
+
+  return {
+    position: { segmentIndex: index, t },
+    distance: Math.hypot(anchor[0] - (a[0] + t * dx), anchor[1] - (a[1] + t * dy)),
+  };
+}
+
+export function closestLinePosition(anchor: TrackBuilderScreenPoint, points: readonly TrackBuilderScreenPoint[]) {
+  let best = { position: { segmentIndex: 0, t: 0 }, distance: Number.POSITIVE_INFINITY };
+
+  for (let index = 0; index < points.length - 1; index++) {
+    const candidate = projectSegment(anchor, points, index);
+
+    if (candidate.distance < best.distance) best = candidate;
+  }
+
+  return best;
+}
+
+export function offsetPosition(offset: number, coordinateCount: number): TrackBuilderLinePosition {
+  const maximum = coordinateCount - 1;
+  const clamped = Math.max(0, Math.min(maximum, offset));
+
+  if (clamped >= maximum) return { segmentIndex: maximum - 1, t: 1 };
+  const segmentIndex = Math.floor(clamped);
+
+  return { segmentIndex, t: clamped - segmentIndex };
+}
+
+export function clampPositionToSection(position: TrackBuilderLinePosition, section: TrackBuilderSection): TrackBuilderLinePosition {
+  const sourceCoordinates = section.sourceCoordinates;
+  const start = section.startPosition ?? { segmentIndex: 0, t: 0 };
+  const end = section.endPosition ?? { segmentIndex: sourceCoordinates.length - 2, t: 1 };
+  const low = comparePositions(start, end) <= 0 ? start : end;
+  const high = comparePositions(start, end) <= 0 ? end : start;
+
+  if (comparePositions(position, low) < 0) return low;
+  if (comparePositions(position, high) > 0) return high;
+
+  return position;
+}
+
+export function projectedPositionOffset(points: readonly TrackBuilderScreenPoint[], offsets: readonly number[], position: TrackBuilderLinePosition): number {
+  const index = Math.max(0, Math.min(points.length - 2, position.segmentIndex));
+  const a = points[index];
+  const b = points[index + 1];
+
+  return offsets[index] + Math.hypot(b[0] - a[0], b[1] - a[1]) * position.t;
 }

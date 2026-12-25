@@ -161,15 +161,6 @@ class OverpassRateLimiterClass {
         return this.executeRequestWithRetry(query, attempt + 1);
       }
 
-      if (error instanceof Error && error.message.includes("429") && attempt < this.maxRetries) {
-        const delay = this.retryDelayMs * (attempt + 1);
-
-        logger.warn(`Overpass rate limited, retrying in ${delay}ms (attempt ${attempt + 1}/${this.maxRetries})`);
-        await sleep(delay);
-
-        return this.executeRequestWithRetry(query, attempt + 1);
-      }
-
       throw error;
     }
   }

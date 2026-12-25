@@ -1,4 +1,4 @@
-# Places Utilities
+# Places - Utilities
 
 Provider for [Places](https://community.obsidian.md/plugins/places), with track classification and naming, track building, and route playback.
 
@@ -12,8 +12,7 @@ This is not a stand-alone plugin, to use, install along side [Places](https://co
 | Track naming (way names) | Identifies the named ways a track follows                   |
 
 Overpass requests go to `https://overpass-api.de/api/interpreter`, falling back to
-`https://overpass.kumi.systems/api/interpreter`. Track matching uses whichever provider the block
-selects, so its own requests are described by that provider's plugin.
+`https://overpass.kumi.systems/api/interpreter`. The selected track-matching provider handles track requests. Its plugin lists the network requests.
 
 ## Background tasks
 

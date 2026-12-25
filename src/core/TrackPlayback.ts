@@ -1,4 +1,4 @@
-import type { TrackPoint } from 'places-shared/geo';
+import { type TrackPoint, longitudeDelta, DistanceCalculator } from 'places-shared/geo';
 
 export interface IndexedPoint {
   latitude: number;
@@ -34,9 +34,7 @@ export function smoothCameraPosition(previous: SmoothedCameraPosition | undefine
 }
 
 function interpolateWrappedDegrees(from: number, to: number, amount: number): number {
-  const delta = ((to - from + 540) % 360) - 180;
-
-  return from + delta * amount;
+  return from + longitudeDelta(from, to) * amount;
 }
 
 export function indexTrackSegments(segments: readonly (readonly TrackPoint[])[]): IndexedPoint[] {
@@ -50,7 +48,7 @@ export function indexTrackSegments(segments: readonly (readonly TrackPoint[])[])
       const point = segment[pointIndex];
       const previous = indexed[indexed.length - 1];
 
-      if (previous && pointIndex > 0) total += haversineMeters(previous.latitude, previous.longitude, point.latitude, point.longitude);
+      if (previous && pointIndex > 0) total += DistanceCalculator.haversineDistanceMeters(previous.latitude, previous.longitude, point.latitude, point.longitude);
       const timestampMs = point.time?.getTime();
 
       indexed.push({
@@ -95,7 +93,7 @@ export function nearestProgress(points: readonly IndexedPoint[], latitude: numbe
     const end = points[index + 1];
 
     if (!end || start.segmentIndex !== end.segmentIndex) {
-      const distance = Math.hypot((start.longitude - longitude) * scaleX, start.latitude - latitude);
+      const distance = Math.hypot(longitudeDelta(longitude, start.longitude) * scaleX, start.latitude - latitude);
 
       if (distance < bestDistance) {
         bestDistance = distance;
@@ -106,9 +104,9 @@ export function nearestProgress(points: readonly IndexedPoint[], latitude: numbe
       continue;
     }
 
-    const ax = (start.longitude - longitude) * scaleX;
+    const ax = longitudeDelta(longitude, start.longitude) * scaleX;
     const ay = start.latitude - latitude;
-    const dx = (end.longitude - start.longitude) * scaleX;
+    const dx = longitudeDelta(start.longitude, end.longitude) * scaleX;
     const dy = end.latitude - start.latitude;
     const denominator = dx * dx + dy * dy;
     const ratio = denominator > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / denominator)) : 0;
@@ -203,7 +201,7 @@ function coordinateAtDistance(points: readonly IndexedPoint[], distance: number)
 
   return {
     latitude: start.latitude + (end.latitude - start.latitude) * ratio,
-    longitude: start.longitude + (end.longitude - start.longitude) * ratio,
+    longitude: longitudeDelta(0, interpolateWrappedDegrees(start.longitude, end.longitude, ratio)),
     segmentIndex: end.segmentIndex,
   };
 }
@@ -231,15 +229,6 @@ function segmentDistanceBounds(points: readonly IndexedPoint[], segmentIndex: nu
   }
 
   return { start, end: points[low - 1].distanceMeters };
-}
-
-function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const rad = Math.PI / 180;
-  const dLat = (lat2 - lat1) * rad;
-  const dLon = (lon2 - lon1) * rad;
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
-
-  return 6371008.8 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function bearing(lat1: number, lon1: number, lat2: number, lon2: number): number {

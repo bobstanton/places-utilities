@@ -142,7 +142,7 @@ export function findSummitIndex(points: TrackPoint[]): number {
   for (let i = 0; i < points.length; i++) {
     const elev = points[i].elevationMeters;
 
-    if (elev !== undefined && (elev as number) > maxElev) {
+    if (elev !== undefined && (elev) > maxElev) {
       maxElev = elev;
       maxIdx = i;
     }

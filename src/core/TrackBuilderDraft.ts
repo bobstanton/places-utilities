@@ -1,6 +1,6 @@
 import type { MapSourceContext } from 'places-shared/settings';
 import { sharedRegistryMap } from 'places-shared/utils';
-import type { TrackData } from 'places-shared/geo';
+import type { GpxExtensions, GpxWaypointXml, TrackData } from 'places-shared/geo';
 
 export type TrackBuilderCoordinate = readonly [longitude: number, latitude: number];
 export interface TrackBuilderLinePosition { readonly segmentIndex: number; readonly t: number; }
@@ -20,13 +20,14 @@ export interface TrackBuilderSection {
   readonly sourceFeatureKey?: string;
   readonly name?: string;
   readonly sourceProperties?: Readonly<Record<string, unknown>>;
-  readonly sourceCoordinates?: readonly TrackBuilderCoordinate[];
+  readonly sourceCoordinates: readonly TrackBuilderCoordinate[];
   readonly pointMetadata?: readonly (TrackBuilderPointMetadata | undefined)[];
   readonly sourcePointMetadata?: readonly (TrackBuilderPointMetadata | undefined)[];
   readonly startPosition?: TrackBuilderLinePosition;
   readonly endPosition?: TrackBuilderLinePosition;
   readonly startCoordinateOverride?: TrackBuilderCoordinate;
   readonly endCoordinateOverride?: TrackBuilderCoordinate;
+  readonly gpxExtensions?: string;
   readonly breakBefore?: boolean;
 }
 
@@ -36,10 +37,11 @@ export interface TrackBuilderWaypoint {
   readonly name?: string;
   readonly symbol?: string;
   readonly description?: string;
-  readonly gpxInnerXml?: string;
+  readonly gpxXml?: GpxWaypointXml;
 }
 
 export interface TrackBuilderDraft {
+  readonly gpxExtensions?: readonly GpxExtensions[];
   readonly sections: readonly TrackBuilderSection[];
   readonly waypoints?: readonly TrackBuilderWaypoint[];
 }
@@ -50,23 +52,22 @@ export interface TrackBuilderHistory {
   readonly redo: readonly TrackBuilderDraft[];
 }
 
-export interface ParsedTrackBuilderGpx {
-  readonly name?: string;
-  readonly sections: readonly TrackBuilderSection[];
-  readonly waypoints: readonly TrackBuilderWaypoint[];
-}
-
 export function trackDataToTrackBuilderSections(track: TrackData): readonly TrackBuilderSection[] {
   const paths = track.segments?.length ? track.segments : [track.points];
   const sections = paths.map((points, index): TrackBuilderSection | undefined => {
-    const coordinates: TrackBuilderCoordinate[] = points
-      .filter(point => Number.isFinite(point.longitude) && Number.isFinite(point.latitude))
-      .map(point => [point.longitude, point.latitude]);
-    const pointMetadata = points
-      .filter(point => Number.isFinite(point.longitude) && Number.isFinite(point.latitude))
-      .map(point => point.elevationMeters !== undefined || point.time
-        ? { elevationMeters: point.elevationMeters, time: point.time?.toISOString() }
+    const segment = track.metadata.gpx?.segments[index];
+    const coordinates: TrackBuilderCoordinate[] = [];
+    const pointMetadata: (TrackBuilderPointMetadata | undefined)[] = [];
+
+    points.forEach((point, i) => {
+      if (!Number.isFinite(point.longitude) || !Number.isFinite(point.latitude)) return;
+      const gpxInnerXml = segment?.points[i] || undefined;
+
+      coordinates.push([point.longitude, point.latitude]);
+      pointMetadata.push(point.elevationMeters !== undefined || point.time || gpxInnerXml
+        ? { elevationMeters: point.elevationMeters, time: point.time?.toISOString(), gpxInnerXml }
         : undefined);
+    });
 
     if (coordinates.length < 2) return undefined;
 
@@ -75,6 +76,7 @@ export function trackDataToTrackBuilderSections(track: TrackData): readonly Trac
       sourceFeatureKey: `track-import:${index}`,
       layerId: 'track-import',
       name: track.metadata.name,
+      gpxExtensions: segment?.extensions,
       coordinates,
       sourceCoordinates: coordinates,
       pointMetadata,
@@ -91,7 +93,7 @@ export function trackDataToTrackBuilderSections(track: TrackData): readonly Trac
 const DEFAULT_JOIN_TOLERANCE_METERS = 5;
 
 const REGISTRY_KEY = Symbol.for('places.map.track-builder-drafts');
-const EMPTY_DRAFT: TrackBuilderDraft = Object.freeze({ sections: Object.freeze([]), waypoints: Object.freeze([]) });
+const EMPTY_DRAFT: TrackBuilderDraft = Object.freeze({ sections: Object.freeze([]), waypoints: Object.freeze([]), gpxExtensions: Object.freeze([]) });
 
 type DraftRegistry = Map<string, TrackBuilderHistory>;
 
@@ -181,10 +183,11 @@ export function replaceTrackBuilderSections(key: string, sections: readonly Trac
   return commit(key, current, { sections });
 }
 
-export function replaceTrackBuilderContent(key: string, sections: readonly TrackBuilderSection[], waypoints: readonly TrackBuilderWaypoint[]): TrackBuilderHistory {
+export function replaceTrackBuilderContent(key: string, sections: readonly TrackBuilderSection[],
+  waypoints: readonly TrackBuilderWaypoint[], gpxExtensions: readonly GpxExtensions[] = []): TrackBuilderHistory {
   const current = getTrackBuilderHistory(key);
 
-  return commit(key, current, { sections, waypoints });
+  return commit(key, current, { sections, waypoints, gpxExtensions });
 }
 
 export function reverseTrackBuilderSection(section: TrackBuilderSection): TrackBuilderSection {
@@ -393,20 +396,7 @@ export function redoTrackBuilderEdit(key: string): TrackBuilderHistory {
 }
 
 export function trackBuilderSegments(draft: TrackBuilderDraft, joinToleranceMeters = DEFAULT_JOIN_TOLERANCE_METERS): TrackBuilderCoordinate[][] {
-  const segments: TrackBuilderCoordinate[][] = [];
-
-  for (const section of draft.sections) {
-    if (section.coordinates.length < 2) continue;
-    const current = segments[segments.length - 1];
-
-    if (current && continuesPreviousSection(current[current.length - 1], section, joinToleranceMeters)) {
-      current.push(...section.coordinates.slice(1));
-    } else {
-      segments.push([...section.coordinates]);
-    }
-  }
-
-  return segments;
+  return joinDraftSections(draft, joinToleranceMeters, section => section.coordinates);
 }
 
 interface TrackBuilderOutputPoint {
@@ -414,89 +404,59 @@ interface TrackBuilderOutputPoint {
   metadata?: TrackBuilderPointMetadata;
 }
 
-function trackBuilderPointSegments(draft: TrackBuilderDraft, joinToleranceMeters = DEFAULT_JOIN_TOLERANCE_METERS): TrackBuilderOutputPoint[][] {
-  const segments: TrackBuilderOutputPoint[][] = [];
+function joinDraftSections<T>(draft: TrackBuilderDraft, tolerance: number, project: (section: TrackBuilderSection, segmentIndex: number) => readonly T[]): T[][] {
+  const segments: T[][] = [];
+  let previous: TrackBuilderCoordinate | undefined;
 
   for (const section of draft.sections) {
     if (section.coordinates.length < 2) continue;
-    const metadata = trackBuilderSectionPointMetadata(section);
-    const points = section.coordinates.map((coordinate, index) => ({ coordinate, metadata: metadata[index] }));
-    const current = segments[segments.length - 1];
+    const join = previous && continuesPreviousSection(previous, section, tolerance);
+    const points = project(section, join ? segments.length - 1 : segments.length);
 
-    if (current && continuesPreviousSection(current[current.length - 1].coordinate, section, joinToleranceMeters)) {
-      current.push(...points.slice(1));
+    if (join) {
+      const current = segments[segments.length - 1];
+
+      for (let index = 1; index < points.length; index++) current.push(points[index]);
     } else {
-      segments.push(points);
+      segments.push([...points]);
     }
+    previous = section.coordinates[section.coordinates.length - 1];
   }
 
   return segments;
 }
 
+function wrapExtensions(content?: string): string {
+  return content ? `<extensions>${content}</extensions>` : '';
+}
+
 export function serializeTrackBuilderGpx(draft: TrackBuilderDraft, name: string): string {
-  const segments = trackBuilderPointSegments(draft);
-  const body = segments.map(segment => `    <trkseg>\n${segment.map(point => serializeGpxPoint(point)).join('\n')}\n    </trkseg>`).join('\n');
-  const waypoints = trackBuilderWaypoints(draft).map(waypoint => serializeGpxWaypoint(waypoint)).join('\n');
+  const extensions = (scope: keyof GpxExtensions) => wrapExtensions(draft.gpxExtensions?.map(xml => xml[scope]).join(''));
+  const segmentXml: string[] = [];
+  const segments = joinDraftSections(draft, DEFAULT_JOIN_TOLERANCE_METERS, (section, segmentIndex) => {
+    const metadata = trackBuilderSectionPointMetadata(section);
 
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Places" xmlns="http://www.topografix.com/GPX/1/1">\n${waypoints ? `${waypoints}\n` : ''}  <trk>\n    <name>${escapeXml(name)}</name>\n${body}\n  </trk>\n</gpx>\n`;
-}
+    if (section.gpxExtensions) segmentXml[segmentIndex] = (segmentXml[segmentIndex] ?? '') + section.gpxExtensions;
 
-export function parseTrackBuilderGpx(content: string): ParsedTrackBuilderGpx {
-  if (!/<(?:[A-Za-z_][\w.-]*:)?gpx\b/i.test(content)) throw new Error('The selected file is not GPX XML.');
-  const trackElements = xmlElementBodies(content, 'trk');
-  const routeElements = xmlElementBodies(content, 'rte');
-  const segments = trackElements.flatMap(track => xmlElementBodies(track, 'trkseg').map(segment => xmlPoints(segment, 'trkpt')));
+    return section.coordinates.map((coordinate, index) => ({ coordinate, metadata: metadata[index] }));
+  });
+  const metadata = extensions('metadata');
 
-  segments.push(...routeElements.map(route => xmlPoints(route, 'rtept')));
-  const editableSegments = segments.filter(segment => segment.length >= 2);
-  const waypoints = xmlWaypoints(content);
-
-  if (editableSegments.length === 0 && waypoints.length === 0) {
-    throw new Error('The GPX file has no track or route segment with at least two points, and no waypoints.');
-  }
-
-  const name = firstXmlText(xmlElementBodies(content, 'metadata')[0], 'name')
-    ?? firstXmlText(trackElements[0], 'name')
-    ?? firstXmlText(routeElements[0], 'name');
-  const sections = editableSegments.map((points, index): TrackBuilderSection => ({
-    id: `gpx-import:${index}`,
-    sourceFeatureKey: `gpx-import:${index}`,
-    layerId: 'gpx-import',
-    coordinates: points.map(point => point.coordinate),
-    sourceCoordinates: points.map(point => point.coordinate),
-    pointMetadata: points.map(point => point.metadata),
-    sourcePointMetadata: points.map(point => point.metadata),
-    startPosition: { segmentIndex: 0, t: 0 },
-    endPosition: { segmentIndex: points.length - 2, t: 1 },
-    breakBefore: index > 0,
-  }));
-
-  return { name, sections, waypoints };
-}
-
-function xmlWaypoints(content: string): TrackBuilderWaypoint[] {
-  const qualifiedName = '(?:[A-Za-z_][\\w.-]*:)?wpt';
-  const pattern = new RegExp(`<${qualifiedName}\\b([^>]*?)(?:\\/\\s*>|>([\\s\\S]*?)<\\/${qualifiedName}\\s*>)`, 'gi');
-  const waypoints: TrackBuilderWaypoint[] = [];
-
-  for (const match of content.matchAll(pattern)) {
-    const latitude = xmlNumberAttribute(match[1], 'lat');
-    const longitude = xmlNumberAttribute(match[1], 'lon');
-
-    if (latitude === undefined || longitude === undefined || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) continue;
-    const innerXml = match[2] ?? '';
-
-    waypoints.push({
-      id: `gpx-waypoint:${waypoints.length}`,
-      coordinate: [longitude, latitude],
-      name: firstXmlText(innerXml, 'name'),
-      symbol: firstXmlText(innerXml, 'sym'),
-      description: firstXmlText(innerXml, 'desc'),
-      gpxInnerXml: innerXml || undefined,
-    });
-  }
-
-  return waypoints;
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<gpx version="1.1" creator="Places" xmlns="http://www.topografix.com/GPX/1/1">',
+    metadata && `  <metadata>${metadata}</metadata>`,
+    ...trackBuilderWaypoints(draft).map(serializeGpxWaypoint),
+    '  <trk>',
+    `    <name>${escapeXml(name)}</name>`,
+    extensions('track'),
+    ...segments.map((segment, index) => [
+      '    <trkseg>', ...segment.map(serializeGpxPoint), wrapExtensions(segmentXml[index]), '    </trkseg>',
+    ].filter(Boolean).join('\n')),
+    '  </trk>',
+    extensions('document'),
+    '</gpx>',
+  ].filter(Boolean).join('\n') + '\n';
 }
 
 export function trackDataToTrackBuilderWaypoints(track: TrackData): readonly TrackBuilderWaypoint[] {
@@ -506,7 +466,8 @@ export function trackDataToTrackBuilderWaypoints(track: TrackData): readonly Tra
       id: `track-waypoint:${index}`,
       coordinate: [waypoint.lon, waypoint.lat],
       name: waypoint.name || undefined,
-      symbol: waypoint.symbol,
+      symbol: waypoint.symbol ?? waypoint.iconUrl,
+      gpxXml: track.metadata.gpx?.waypoints[index],
       description: waypoint.description,
     }));
 }
@@ -514,6 +475,7 @@ export function trackDataToTrackBuilderWaypoints(track: TrackData): readonly Tra
 function commit(key: string, current: TrackBuilderHistory, draft: TrackBuilderDraft): TrackBuilderHistory {
   const frozenDraft = Object.freeze({
     sections: Object.freeze([...draft.sections]),
+    gpxExtensions: draft.gpxExtensions ?? current.draft.gpxExtensions,
     waypoints: Object.freeze([...(draft.waypoints ?? current.draft.waypoints ?? [])]),
   });
   const next = Object.freeze({ draft: frozenDraft, undo: Object.freeze([...current.undo, current.draft]), redo: Object.freeze([]) });
@@ -548,41 +510,6 @@ function distanceMeters(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): n
 
 function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character]!);
-}
-
-function xmlElementBodies(content: string | undefined, localName: string): string[] {
-  if (!content) return [];
-  const qualifiedName = `(?:[A-Za-z_][\\w.-]*:)?${localName}`;
-  const pattern = new RegExp(`<${qualifiedName}\\b[^>]*>([\\s\\S]*?)<\\/${qualifiedName}\\s*>`, 'gi');
-
-  return Array.from(content.matchAll(pattern), match => match[1]);
-}
-
-function xmlPoints(content: string, localName: 'trkpt' | 'rtept'): TrackBuilderOutputPoint[] {
-  const qualifiedName = `(?:[A-Za-z_][\\w.-]*:)?${localName}`;
-  const pattern = new RegExp(`<${qualifiedName}\\b([^>]*?)(?:\\/\\s*>|>([\\s\\S]*?)<\\/${qualifiedName}\\s*>)`, 'gi');
-  const points: TrackBuilderOutputPoint[] = [];
-
-  for (const match of content.matchAll(pattern)) {
-    const latitude = xmlNumberAttribute(match[1], 'lat');
-    const longitude = xmlNumberAttribute(match[1], 'lon');
-
-    if (latitude === undefined || longitude === undefined || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) continue;
-    const innerXml = match[2] ?? '';
-    const elevation = firstXmlText(innerXml, 'ele');
-    const time = firstXmlText(innerXml, 'time');
-
-    points.push({
-      coordinate: [longitude, latitude],
-      metadata: innerXml || elevation || time ? {
-        elevationMeters: elevation === undefined || !Number.isFinite(Number(elevation)) ? undefined : Number(elevation),
-        time,
-        gpxInnerXml: innerXml || undefined,
-      } : undefined,
-    });
-  }
-
-  return points;
 }
 
 export function trackBuilderSectionPointMetadata(section: TrackBuilderSection): readonly (TrackBuilderPointMetadata | undefined)[] {
@@ -631,74 +558,29 @@ export function trackBuilderMetadataAtPosition(metadata: readonly (TrackBuilderP
 
 function serializeGpxPoint(point: TrackBuilderOutputPoint): string {
   const [longitude, latitude] = point.coordinate;
-  const original = point.metadata?.gpxInnerXml;
-  const children = original !== undefined
-    ? original
-    : [
-      point.metadata?.elevationMeters !== undefined ? `<ele>${point.metadata.elevationMeters}</ele>` : '',
-      point.metadata?.time ? `<time>${escapeXml(point.metadata.time)}</time>` : '',
-    ].filter(Boolean).join('');
+  const children = [
+    point.metadata?.elevationMeters !== undefined ? `<ele>${point.metadata.elevationMeters}</ele>` : '',
+    point.metadata?.time ? `<time>${escapeXml(point.metadata.time)}</time>` : '',
+    point.metadata?.gpxInnerXml,
+  ].join('');
 
-  return children
-    ? `      <trkpt lat="${latitude}" lon="${longitude}">${children}</trkpt>`
-    : `      <trkpt lat="${latitude}" lon="${longitude}"></trkpt>`;
+  return `      <trkpt lat="${latitude}" lon="${longitude}">${children}</trkpt>`;
 }
 
 function serializeGpxWaypoint(waypoint: TrackBuilderWaypoint): string {
   const [longitude, latitude] = waypoint.coordinate;
-  let children = waypoint.gpxInnerXml ?? '';
+  const xml = waypoint.gpxXml;
+  const body = [
+    xml?.beforeName,
+    waypoint.name && `<name>${escapeXml(waypoint.name)}</name>`,
+    xml?.beforeDescription,
+    waypoint.description && `<desc>${escapeXml(waypoint.description)}</desc>`,
+    xml?.beforeSymbol,
+    waypoint.symbol && `<sym>${escapeXml(waypoint.symbol)}</sym>`,
+    xml?.afterSymbol,
+  ].join('');
 
-  children = withXmlChild(children, 'name', waypoint.name);
-  children = withXmlChild(children, 'desc', waypoint.description);
-  children = withXmlChild(children, 'sym', waypoint.symbol);
-  const body = children.trim();
-
-  return body
-    ? `  <wpt lat="${latitude}" lon="${longitude}">${body}</wpt>`
-    : `  <wpt lat="${latitude}" lon="${longitude}"></wpt>`;
-}
-
-function withXmlChild(inner: string, localName: string, value: string | undefined): string {
-  const qualifiedName = `(?:[A-Za-z_][\\w.-]*:)?${localName}`;
-  const pattern = new RegExp(`<${qualifiedName}\\b[^>]*?(?:\\/\\s*>|>[\\s\\S]*?<\\/${qualifiedName}\\s*>)`, 'i');
-
-  if (value === undefined || value === '') return inner.replace(pattern, '');
-  const replacement = `<${localName}>${escapeXml(value)}</${localName}>`;
-
-  return pattern.test(inner) ? inner.replace(pattern, replacement) : `${inner}${replacement}`;
-}
-
-function xmlNumberAttribute(attributes: string, name: string): number | undefined {
-  const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(["'])(.*?)\\1`, 'i').exec(attributes);
-
-  if (!match) return undefined;
-  const value = Number.parseFloat(match[2]);
-
-  return Number.isFinite(value) ? value : undefined;
-}
-
-function firstXmlText(content: string | undefined, localName: string): string | undefined {
-  const body = xmlElementBodies(content, localName)[0];
-
-  if (body === undefined) return undefined;
-  const text = decodeXml(body.replace(/<[^>]*>/g, '').trim());
-
-  return text || undefined;
-}
-
-function decodeXml(value: string): string {
-  return value.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);/gi, entity => {
-    const token = entity.slice(1, -1).toLowerCase();
-
-    if (token[0] === '#') {
-      const hexadecimal = token[1] === 'x';
-      const codePoint = Number.parseInt(token.slice(hexadecimal ? 2 : 1), hexadecimal ? 16 : 10);
-
-      return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : entity;
-    }
-
-    return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[token] ?? entity;
-  });
+  return `  <wpt lat="${latitude}" lon="${longitude}">${body}</wpt>`;
 }
 
 function getRegistry(): DraftRegistry {

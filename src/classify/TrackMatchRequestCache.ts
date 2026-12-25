@@ -5,7 +5,6 @@ import { withTimeout } from "places-shared/utils";
 export const TRACK_MATCH_TIMEOUT_MS = 60_000;
 
 interface CachedTrackMatch {
-  costing: TrackMatchCosting;
   coordinates: Float64Array;
   promise: Promise<TrackMatchResult>;
   expiresAt: number;
@@ -36,7 +35,7 @@ export class TrackMatchRequestCache {
 
     const key = this.key(coordinates, costing);
     const entries = requests.get(key) ?? [];
-    const cached = entries.find(entry => entry.costing === costing && entry.coordinates.length === coordinates.length * 2
+    const cached = entries.find(entry => entry.coordinates.length === coordinates.length * 2
       && coordinates.every((point, i) => Object.is(point.latitude, entry.coordinates[i * 2])
         && Object.is(point.longitude, entry.coordinates[i * 2 + 1])));
 
@@ -57,7 +56,6 @@ export class TrackMatchRequestCache {
 
     coordinates.forEach((point, i) => { snapshot[i * 2] = point.latitude; snapshot[i * 2 + 1] = point.longitude; });
     const entry: CachedTrackMatch = {
-      costing,
       coordinates: snapshot,
       promise,
       expiresAt: now + TrackMatchRequestCache.RESULT_TTL_MS,

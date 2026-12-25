@@ -19,7 +19,7 @@ export class TrackBuilderWaypointModal extends Modal {
     this.description = waypoint.description ?? '';
   }
 
-  onOpen(): void {
+  override onOpen(): void {
     const { contentEl } = this;
 
     contentEl.createEl('h1', { text: 'Edit waypoint' });
@@ -40,7 +40,7 @@ export class TrackBuilderWaypointModal extends Modal {
 
     new Setting(contentEl)
       .setName('Symbol')
-      .setDesc('Waypoint symbol value. Emoji render directly; named values use the waypoint icon mapping.')
+      .setDesc('Symbol used for the waypoint marker.')
       .addText(text => text.setValue(this.symbol).onChange(value => { this.symbol = value; }));
 
     new Setting(contentEl)
@@ -62,7 +62,7 @@ export class TrackBuilderWaypointModal extends Modal {
         .onClick(() => this.submit()));
   }
 
-  onClose(): void {
+  override onClose(): void {
     this.contentEl.empty();
   }
 

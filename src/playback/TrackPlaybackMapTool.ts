@@ -4,7 +4,7 @@ import type { MapToolFactory } from "places-shared/settings";
 import { getErrorMessage, logger } from "places-shared/utils";
 import { TrackPlaybackController, parseTrackPlaybackConfig, type TrackPlaybackConfig, type TrackPlaybackControllerOptions } from './TrackPlaybackController';
 
-export const trackPlaybackMapTool: MapToolFactory = {
+export const trackPlaybackMapTool: MapToolFactory<{ app: App; map: maplibregl.Map; Marker: TrackPlaybackControllerOptions['Marker'] }> = {
   id: 'playback',
   engine: 'maplibre',
   suppressEmptyMapHelp: true,
@@ -46,18 +46,19 @@ export const trackPlaybackMapTool: MapToolFactory = {
     }
 
     const controller = new TrackPlaybackController({
-      app: options.app as App,
-      map: options.map as maplibregl.Map,
+      app: options.app,
+      map: options.map,
       runProgrammaticCamera: move => options.engineApi.runProgrammaticCamera(move),
       getPlacePositionHandle: placeId => options.engineApi.getPlacePositionHandle(placeId),
       getSelectableTracks: () => options.engineApi.getSelectableTracks(),
-      Marker: options.engineApi.Marker as TrackPlaybackControllerOptions['Marker'],
-      onTrackSelected: handler => options.engineApi.onTrackSelected(handler),
+      Marker: options.engineApi.Marker,
+      trackPoints: options.engineApi.trackPoints,
+      channel: options.config.selectionChannel?.trim() || 'primary',
       container: options.container,
       sourcePath: options.source.path,
       trackLoader: options.trackLoader,
       config,
-      allowPitch: options.config.pitch || Boolean(options.config.terrainProvider),
+      allowPitch: options.config.pitch,
     });
 
     void controller.setup();
@@ -67,7 +68,7 @@ export const trackPlaybackMapTool: MapToolFactory = {
         try {
           return controller.updateConfig(
             parseTrackPlaybackConfig(toolConfig),
-            mapConfig.pitch || Boolean(mapConfig.terrainProvider),
+            mapConfig.pitch,
           );
         } catch {
           return false;

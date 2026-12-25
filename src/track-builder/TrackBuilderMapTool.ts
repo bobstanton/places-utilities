@@ -2,8 +2,9 @@ import type * as maplibregl from 'maplibre-gl';
 import type { App } from 'obsidian';
 import type { MapToolFactory, TrackBuilderConfig } from "places-shared/settings";
 import { TrackBuilderController } from './TrackBuilderController';
+import { isRecord } from "places-shared/utils";
 
-export function createTrackBuilderMapTool(): MapToolFactory {
+export function createTrackBuilderMapTool(): MapToolFactory<{ app: App; map: maplibregl.Map; Marker: typeof maplibregl.Marker }> {
   return {
     id: 'trackbuilder',
     engine: 'maplibre',
@@ -16,9 +17,9 @@ export function createTrackBuilderMapTool(): MapToolFactory {
       if (options.toolConfig === false) return undefined;
       const config = parseTrackBuilderToolConfig(options.toolConfig);
       const controller = new TrackBuilderController({
-        app: options.app as App,
-        map: options.map as maplibregl.Map,
-        Marker: options.engineApi.Marker as typeof maplibregl.Marker,
+        app: options.app,
+        map: options.map,
+        Marker: options.engineApi.Marker,
         container: options.container,
         source: options.source,
         config,
@@ -35,11 +36,9 @@ export function createTrackBuilderMapTool(): MapToolFactory {
 }
 
 export function parseTrackBuilderToolConfig(value: unknown): TrackBuilderConfig {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('tools.trackbuilder must be a mapping.');
-  }
+  if (!isRecord(value)) throw new Error('tools.trackbuilder must be a mapping.');
 
-  const entry = value as Record<string, unknown>;
+  const entry = value;
   const text = (key: string): string | undefined => {
     const setting = entry[key];
 

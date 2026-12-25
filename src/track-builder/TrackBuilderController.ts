@@ -1,23 +1,23 @@
+import { readOverlayFields } from 'places-shared/services';
 import { normalizePath, Notice, setIcon, type App } from 'obsidian';
 import type * as GeoJSON from 'geojson';
 import { addTrackBuilderWaypoint, appendTrackBuilderSection, appendTrackBuilderSections, clearTrackBuilderDraft, getTrackBuilderHistory, insertDirectTrackBuilderSection, prependTrackBuilderSections, redoTrackBuilderEdit, removeLastTrackBuilderSection, removeTrackBuilderWaypoint, replaceTrackBuilderContent, reverseTrackBuilderSection, replaceTrackBuilderSection, replaceTrackBuilderSections, serializeTrackBuilderGpx, trackBuilderDraftKey, trackBuilderSegments, trackBuilderWaypoints, trackDataToTrackBuilderSections, trackDataToTrackBuilderWaypoints, undoTrackBuilderEdit, updateTrackBuilderWaypoint, type TrackBuilderCoordinate, type TrackBuilderLinePosition, type TrackBuilderSection, type TrackBuilderSectionEndpoint, type TrackBuilderWaypoint } from 'places-utilities/core';
-import { ensureTrackDirectionArrowImage, resolveWaypointIcon } from "places-shared/map";
+import { resolveMarkerIcon, ensureTrackDirectionArrowImage, resolveWaypointIcon } from "places-shared/map";
 import type { MapSourceContext, MapTrackLoader, TrackBuilderConfig } from "places-shared/settings";
 import type { TrackData } from "places-shared/geo";
-import { getErrorMessage, hashString36, logger, PLACES_EXPORTS_FOLDER, sharedRegistryMap, Utilities } from "places-shared/utils";
+import { getErrorMessage, hashString36, logger, sharedRegistryMap, Utilities } from "places-shared/utils";
 import { downloadOrCopy } from "places-shared/obsidian/utils";
 import type { PlaceNoteHost } from "places-shared/map";
-import { km } from "places-shared/units";
-import { coordinateFromPosition, DistanceCalculator } from "places-shared/geo";
+import { DistanceCalculator } from "places-shared/geo";
 import type * as maplibregl from 'maplibre-gl';
 import { isTrackBuilderTurnaround, uniqueTrackBuilderRayCount, type TrackBuilderScreenPoint } from './TrackBuilderDirectEndpoints';
-import { areTrackBuilderJunctionSectionsCompatible, closestCompatibleTrackBuilderJunction, compatibleTrackBuilderJunctions } from './TrackBuilderJunction';
+import { type TrackBuilderJunctionConnection, areTrackBuilderJunctionSectionsCompatible, closestCompatibleTrackBuilderJunction, compatibleTrackBuilderJunctions } from './TrackBuilderJunction';
 import { findTrackBuilderRecordingGaps, replaceTrackBuilderRangesWithMapSections, traceTrackBuilderMapPath, type TrackBuilderMapSnapMatch, type TrackBuilderMapSnapPoint, type TrackBuilderMapSnapReplacement } from './TrackBuilderMapSnap';
-import { bestTrackBuilderContinuation, closestTrackBuilderLinePosition, localSelectionRange, normalizeTrackBuilderSelectionRanges, prioritizeTrackBuilderVertexPosition, shouldSplitTrackBuilderGesture, trackBuilderSelectionProfile, wholeTrackBuilderSectionRange, type TrackBuilderContinuationCandidate, type TrackBuilderSelectionIntensity, type TrackBuilderSelectionPoint } from './TrackBuilderSelection';
+import { bestTrackBuilderContinuation, closestTrackBuilderLinePosition, localSelectionRange, normalizeTrackBuilderSelectionRanges, prioritizeTrackBuilderVertexPosition, shouldSplitTrackBuilderGesture, trackBuilderSelectionIntensity, trackBuilderSelectionProfile, wholeTrackBuilderSectionRange, type TrackBuilderContinuationCandidate, type TrackBuilderSelectionIntensity, type TrackBuilderSelectionRange } from './TrackBuilderSelection';
 import { closestTrackBuilderProjectedPosition, createTrackBuilderCandidateIndex, trackBuilderCandidateBounds, trackBuilderCandidatesAt, type TrackBuilderCandidateIndex, type TrackBuilderCandidateBounds, type TrackBuilderProjectedCandidate } from './TrackBuilderSpatialIndex';
 import { TrackBuilderWaypointModal } from './TrackBuilderWaypointModal';
 import { chooseTrackEndpointContinuation, clipEndpointOverlapSamples, connectedTracePrefix, expandRepeatedFeatureBacktracks, resolveCenterBasedTraceRun, shouldBridgeNearbyTrackEndpoint, shouldKeepPreferredTrackCandidate, shouldTrimEndpointToCurrentSource, TRACK_BRIDGE_MAX_DISTANCE_METERS, type TrackOverlapSample } from './TrackBuilderTrace';
-import { comparePositions, coordinateDistanceSquared, interpolateLine, positionsEqual, sectionLogData, sectionLogSummary, sliceLine } from './TrackBuilderControllerSupport';
+import { positionOffset, offsetPosition, clampPositionToSection, projectedPositionOffset, comparePositions, coordinateDistanceSquared, interpolateLine, positionsEqual, sectionLogData, sectionLogSummary, sliceLine } from './TrackBuilderControllerSupport';
 
 // Between the open picker and the map's top edge.
 const LAYER_PICKER_EDGE_GAP = 12;
@@ -50,6 +50,10 @@ const JUNCTION_MAX_SCREEN_DISTANCE_PIXELS = 10;
 const JUNCTION_MAX_GEOGRAPHIC_DISTANCE_METERS = 12;
 const CONFIGURED_TRACK_STATE_KEY = Symbol.for('places.map.track-builder-configured-tracks');
 
+function mapLngLat(coordinate: TrackBuilderCoordinate): [number, number] {
+  return [coordinate[0], coordinate[1]];
+}
+
 interface ConfiguredTrackState {
   readonly path: string;
   readonly name?: string;
@@ -77,20 +81,15 @@ interface DragTraceRun {
   end: TrackBuilderLinePosition;
 }
 
-interface DeleteSelection {
+interface DeleteSelection extends TrackBuilderSelectionRange {
   readonly sectionId: string;
-  start: TrackBuilderLinePosition;
-  end: TrackBuilderLinePosition;
-}
-
-interface TrackBuilderRange {
-  start: TrackBuilderLinePosition;
-  end: TrackBuilderLinePosition;
 }
 
 interface SnapSelection extends DeleteSelection {
-  ranges: TrackBuilderRange[];
+  ranges: TrackBuilderSelectionRange[];
 }
+
+type RangeMarkerTarget = { readonly action: 'delete'; readonly selection: DeleteSelection } | { readonly action: 'snap'; readonly selection: SnapSelection };
 
 interface SnapRangePreview extends TrackBuilderMapSnapReplacement {
   readonly inputPointCount: number;
@@ -211,7 +210,7 @@ export class TrackBuilderController {
   };
   private readonly onKeyDown = (event: KeyboardEvent) => this.handleKeyDown(event);
   private readonly onDocumentPointerDown = (event: PointerEvent) => {
-    if (this.layerPicker?.hidden || this.toolbar.contains(event.target as Node)) return;
+    if (this.layerPicker?.hidden || event.composedPath().includes(this.toolbar)) return;
     this.setLayerPickerOpen(false);
   };
 
@@ -287,7 +286,9 @@ export class TrackBuilderController {
     if (!file) return [];
     const frontmatter = this.options.app.metadataCache.getFileCache(file)?.frontmatter;
 
-    if (!frontmatter?.['Overlay Source'] && !frontmatter?.['Overlay Cache']) return [];
+    const fields = readOverlayFields(frontmatter);
+
+    if (!fields.source.value && !fields.cache.value) return [];
 
     return [sourcePath];
   }
@@ -558,7 +559,7 @@ export class TrackBuilderController {
 
     this.selectionIntensityOutput = control.createEl('output', { cls: 'places-track-builder-selection-intensity-output' });
     input.addEventListener('input', () => {
-      this.selectionIntensity = Math.max(1, Math.min(5, Number(input.value))) as TrackBuilderSelectionIntensity;
+      this.selectionIntensity = trackBuilderSelectionIntensity(Number(input.value));
       this.updateSelectionIntensityOutput();
       this.refreshCandidateSelection();
     });
@@ -756,10 +757,10 @@ export class TrackBuilderController {
       ];
     });
     const isGeometricLeaf = (coordinate: TrackBuilderCoordinate): boolean => {
-      const origin = this.options.map.project(coordinate as [number, number]);
+      const origin = this.options.map.project(mapLngLat(coordinate));
       const rays: TrackBuilderScreenPoint[] = endpointRays.flatMap(candidate => {
         if (DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], candidate.coordinate[1], candidate.coordinate[0]) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS) return [];
-        const neighbor = this.options.map.project(candidate.neighbor as [number, number]);
+        const neighbor = this.options.map.project(mapLngLat(candidate.neighbor));
 
         return [[neighbor.x - origin.x, neighbor.y - origin.y] as TrackBuilderScreenPoint];
       });
@@ -789,7 +790,7 @@ export class TrackBuilderController {
       if (endIsOpen || isGeometricLeaf(end)) anchors.push({ id: `${section.id}:end`, sectionId: section.id, endpoint: 'end', coordinate: end });
 
       const projected = section.coordinates.map(coordinate => {
-        const point = this.options.map.project(coordinate as [number, number]);
+        const point = this.options.map.project(mapLngLat(coordinate));
 
         return [point.x, point.y] as TrackBuilderScreenPoint;
       });
@@ -810,7 +811,7 @@ export class TrackBuilderController {
     let best: { anchor: DirectEndpointAnchor; distance: number } | undefined;
 
     for (const anchor of this.directEndpointAnchors()) {
-      const projected = this.options.map.project(anchor.coordinate as [number, number]);
+      const projected = this.options.map.project(mapLngLat(anchor.coordinate));
       const distance = Math.hypot(point.x - projected.x, point.y - projected.y);
 
       if (distance <= DIRECT_ENDPOINT_SNAP_DISTANCE_PIXELS && (!best || distance < best.distance)) best = { anchor, distance };
@@ -950,7 +951,7 @@ export class TrackBuilderController {
 
       if (!this.directAnchor) {
         if (endpoint) this.selectDirectAnchor(endpoint);
-        else if (this.joining) this.status.setText('Join segments · choose a highlighted endpoint');
+        else if (this.joining) this.status.setText('Join segments: choose a highlighted endpoint');
         else {
           this.directAnchor = { coordinate: [event.lngLat.lng, event.lngLat.lat] };
           this.render();
@@ -960,7 +961,7 @@ export class TrackBuilderController {
       }
 
       if (this.joining && !endpoint) {
-        this.status.setText('Join segments · choose another highlighted endpoint');
+        this.status.setText('Join segments: choose another highlighted endpoint');
 
         return;
       }
@@ -1118,7 +1119,7 @@ export class TrackBuilderController {
     this.render();
   }
 
-  private findCandidateAt(point: maplibregl.Point, preferred?: TrackBuilderSection, maximumDistance = Number.POSITIVE_INFINITY, candidateIndex?: SnapCandidateIndex): TrackBuilderSection | undefined {
+  private findCandidateAt(point: TrackBuilderMapSnapPoint, preferred?: TrackBuilderSection, maximumDistance = Number.POSITIVE_INFINITY, candidateIndex?: SnapCandidateIndex): TrackBuilderSection | undefined {
     const tolerance = 10;
     const indexed = candidateIndex
       ? trackBuilderCandidatesAt(candidateIndex, [point.x, point.y])
@@ -1144,7 +1145,7 @@ export class TrackBuilderController {
       const indexedPreferred = indexed?.find(candidate => candidate.candidate.id === preferred.id);
       const preferredDistance = indexedPreferred
         ? closestTrackBuilderProjectedPosition([point.x, point.y], indexedPreferred.points).distance
-        : this.screenDistance(point, preferred.sourceCoordinates ?? preferred.coordinates);
+        : this.screenDistance(point, preferred.sourceCoordinates);
 
       if (shouldKeepPreferredTrackCandidate(preferredDistance, closest?.distance ?? Number.POSITIVE_INFINITY, maximumDistance)) {
         this.candidateDistances.set(preferred.id, preferredDistance);
@@ -1174,7 +1175,7 @@ export class TrackBuilderController {
         if (coordinates.length < 2) continue;
         const layerId = feature.layer?.id ?? '';
         const id = hashString36(JSON.stringify([feature.source, feature.sourceLayer, feature.id, coordinates]));
-        const section: TrackBuilderSection = { id, coordinates, sourceCoordinates: coordinates, layerId, sourceLayer: feature.sourceLayer, featureId: feature.id, name: feature.properties?.name as string | undefined, sourceProperties: feature.properties };
+        const section: TrackBuilderSection = { id, coordinates, sourceCoordinates: coordinates, layerId, sourceLayer: feature.sourceLayer, featureId: feature.id, name: typeof feature.properties?.name === 'string' ? feature.properties.name : undefined, sourceProperties: feature.properties };
 
         sections.set(id, section);
       }
@@ -1257,16 +1258,16 @@ export class TrackBuilderController {
       this.coordinateLineConnection(anchor, section.coordinates).geographicDistanceMeters <= TRACK_BRIDGE_MAX_DISTANCE_METERS));
   }
 
-  private projectedSelectionPoints(section: TrackBuilderSection): TrackBuilderSelectionPoint[] {
-    return (section.sourceCoordinates ?? section.coordinates).map(coordinate => {
-      const point = this.options.map.project(coordinate as [number, number]);
+  private projectedSelectionPoints(section: TrackBuilderSection): TrackBuilderScreenPoint[] {
+    return section.sourceCoordinates.map(coordinate => {
+      const point = this.options.map.project(mapLngLat(coordinate));
 
       return [point.x, point.y];
     });
   }
 
   private selectionForCandidate(candidate: TrackBuilderSection, point: maplibregl.Point): TrackBuilderSection[] {
-    const coordinates = candidate.sourceCoordinates ?? candidate.coordinates;
+    const coordinates = candidate.sourceCoordinates;
     const profile = trackBuilderSelectionProfile(this.selectionIntensity);
 
     if (profile.localHalfLengthPixels !== undefined) {
@@ -1305,11 +1306,11 @@ export class TrackBuilderController {
     return sections;
   }
 
-  private inwardSelectionReference(section: TrackBuilderSection, endpoint: 'start' | 'end'): TrackBuilderSelectionPoint {
+  private inwardSelectionReference(section: TrackBuilderSection, endpoint: 'start' | 'end'): TrackBuilderScreenPoint {
     const points = section.coordinates.map(coordinate => {
-      const point = this.options.map.project(coordinate as [number, number]);
+      const point = this.options.map.project(mapLngLat(coordinate));
 
-      return [point.x, point.y] as TrackBuilderSelectionPoint;
+      return [point.x, point.y] as TrackBuilderScreenPoint;
     });
     const anchor = endpoint === 'start' ? points[0] : points[points.length - 1];
     const indexes = endpoint === 'start'
@@ -1334,7 +1335,7 @@ export class TrackBuilderController {
     for (let hop = 0; hop < hops; hop++) {
       const leftSection = chain[0];
       const leftAnchor = leftSection.coordinates[0];
-      const leftPoint = this.options.map.project(leftAnchor as [number, number]);
+      const leftPoint = this.options.map.project(mapLngLat(leftAnchor));
       const left = bestTrackBuilderContinuation(
         [leftPoint.x, leftPoint.y],
         this.inwardSelectionReference(leftSection, 'start'),
@@ -1352,7 +1353,7 @@ export class TrackBuilderController {
 
       const rightSection = chain[chain.length - 1];
       const rightAnchor = rightSection.coordinates[rightSection.coordinates.length - 1];
-      const rightPoint = this.options.map.project(rightAnchor as [number, number]);
+      const rightPoint = this.options.map.project(mapLngLat(rightAnchor));
       const right = bestTrackBuilderContinuation(
         [rightPoint.x, rightPoint.y],
         this.inwardSelectionReference(rightSection, 'end'),
@@ -1460,12 +1461,12 @@ export class TrackBuilderController {
       : undefined;
   }
 
-  private screenDistance(point: maplibregl.Point, coordinates: readonly TrackBuilderCoordinate[]): number {
+  private screenDistance(point: TrackBuilderMapSnapPoint, coordinates: readonly TrackBuilderCoordinate[]): number {
     let minimum = Number.POSITIVE_INFINITY;
 
     for (let index = 1; index < coordinates.length; index++) {
-      const a = this.options.map.project(coordinates[index - 1] as [number, number]);
-      const b = this.options.map.project(coordinates[index] as [number, number]);
+      const a = this.options.map.project(mapLngLat(coordinates[index - 1]));
+      const b = this.options.map.project(mapLngLat(coordinates[index]));
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const denominator = dx * dx + dy * dy;
@@ -1531,35 +1532,35 @@ export class TrackBuilderController {
       const selected = this.selectedWaypoint();
 
       this.status.setText(selected
-        ? `Waypoint · ${selected.name ?? 'unnamed'}`
-        : `Waypoints · ${waypoints.length} placed`);
+        ? `Waypoint, ${selected.name ?? 'unnamed'}`
+        : `Waypoints, ${waypoints.length} placed`);
       this.status.setAttribute('title', selected
         ? 'Drag the marker to move it, or use the edit and delete buttons. Every change is undoable.'
         : 'Click the map to add a waypoint, or click an existing marker to select it. Waypoints are saved alongside the track in the GPX.');
     } else if (this.snapping) {
       this.updateSnapStatus();
     } else if (this.active && this.candidateStartsNewPiece) {
-      this.status.setText(`${trackBuilderSelectionProfile(this.selectionIntensity).label} · separate piece`);
-      this.status.setAttribute('title', 'The pink feature reaches neither open end of the route, so clicking it starts a separate piece. Pieces export as their own GPX track segments until Join two track endpoints connects them.');
+      this.status.setText(`${trackBuilderSelectionProfile(this.selectionIntensity).label}, separate piece`);
+      this.status.setAttribute('title', 'The pink feature misses both route endpoints. It exports as a separate GPX segment until joined.');
     } else {
       // Runs on every pointer move while building; only the idle summary
       // needs the segment count.
       const summary = () => {
         const segmentCount = trackBuilderSegments(history.draft).length;
 
-        return `${history.draft.sections.length} section${history.draft.sections.length === 1 ? '' : 's'} · ${segmentCount} segment${segmentCount === 1 ? '' : 's'}`;
+        return `${history.draft.sections.length} section${history.draft.sections.length === 1 ? '' : 's'}, ${segmentCount} segment${segmentCount === 1 ? '' : 's'}`;
       };
 
       this.status.setText(this.direct
       ? this.joining
         ? this.directAnchor
-          ? 'Join segments · choose second endpoint'
-          : 'Join segments · choose first endpoint'
+          ? 'Join segments: choose second endpoint'
+          : 'Join segments: choose first endpoint'
         : this.directAnchor
-          ? 'Direct line · click destination'
+          ? 'Direct line: click destination'
           : history.draft.sections.length > 0
-            ? 'Direct line · choose endpoint'
-            : 'Direct line · click start point'
+            ? 'Direct line: choose endpoint'
+            : 'Direct line: click start point'
       : this.active
         ? trackBuilderSelectionProfile(this.selectionIntensity).label
         : summary());
@@ -1594,7 +1595,7 @@ export class TrackBuilderController {
     });
     this.holdStatus(
       'Started a separate piece',
-      'This does not touch the route, so it was added as its own segment. Use Join two track endpoints, or Draw direct line, to connect it.',
+      'Added a separate segment. Connect it with Join two track endpoints or Draw direct line.',
     );
   }
 
@@ -1628,7 +1629,7 @@ export class TrackBuilderController {
     if (!this.snapping) return;
 
     if (!this.snapSelection) {
-      this.status.setText('Snap GPX · click a section');
+      this.status.setText('Snap GPX: click a section');
       this.status.title = 'Click a loaded GPX section to select a local range. Snapping follows visible map line features and does not call a routing or map-matching API.';
 
       return;
@@ -1643,7 +1644,7 @@ export class TrackBuilderController {
 
     const count = this.snapPreview.mappedSections.length;
 
-    this.status.setText(`Preview · ${count} feature${count === 1 ? '' : 's'}`);
+    this.status.setText(`Preview, ${count} feature${count === 1 ? '' : 's'}`);
     this.status.title = this.snapPreferredCandidate
       ? 'The green line is the proposed snap. Click another nearby road or trail to prefer it, adjust the cyan boundaries or distance, then apply.'
       : 'The green line is the proposed snap. If nearby paths overlap, click the road or trail to prefer, then apply.';
@@ -1672,8 +1673,8 @@ export class TrackBuilderController {
   }
 
   private localSelectionAtPoint(section: TrackBuilderSection, point: maplibregl.Point): DeleteSelection {
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
-    const center = this.clampPositionToSection(this.positionOnLine(point, sourceCoordinates), section);
+    const sourceCoordinates = section.sourceCoordinates;
+    const center = clampPositionToSection(this.positionOnLine(point, sourceCoordinates), section);
     const range = this.centeredSelectionRange(section, center);
 
     return { sectionId: section.id, start: range.start, end: range.end };
@@ -1705,7 +1706,7 @@ export class TrackBuilderController {
     return { ...preview, id: `delete:${section.id}` };
   }
 
-  private snapPreviewSection(section: TrackBuilderSection, selection: TrackBuilderRange, index = 0): TrackBuilderSection {
+  private snapPreviewSection(section: TrackBuilderSection, selection: TrackBuilderSelectionRange, index = 0): TrackBuilderSection {
     const preview = this.sectionBetween(section, selection.start, selection.end);
 
     return { ...preview, id: `snap:${section.id}:${index}` };
@@ -1783,14 +1784,14 @@ export class TrackBuilderController {
   private normalizeSnapSelection(section: TrackBuilderSection, selection: SnapSelection): void {
     const ranges = normalizeTrackBuilderSelectionRanges(selection.ranges)
       .map(range => ({
-        start: this.clampPositionToSection(range.start, section),
-        end: this.clampPositionToSection(range.end, section),
+        start: clampPositionToSection(range.start, section),
+        end: clampPositionToSection(range.end, section),
       }))
       .filter(range => !positionsEqual(range.start, range.end));
 
     if (ranges.length === 0) return;
     selection.ranges = ranges;
-    const source = section.sourceCoordinates ?? section.coordinates;
+    const source = section.sourceCoordinates;
     const sectionStart = section.startPosition ?? { segmentIndex: 0, t: 0 };
     const sectionEnd = section.endPosition ?? { segmentIndex: source.length - 2, t: 1 };
     const first = ranges[0];
@@ -1810,7 +1811,7 @@ export class TrackBuilderController {
     const section = getTrackBuilderHistory(this.key).draft.sections.find(candidate => candidate.id === this.snapSelection?.sectionId);
 
     if (!section) return;
-    const source = section.sourceCoordinates ?? section.coordinates;
+    const source = section.sourceCoordinates;
 
     this.snapSelection = {
       sectionId: section.id,
@@ -1844,7 +1845,7 @@ export class TrackBuilderController {
     };
     this.snapPreferredCandidate = undefined;
     this.render();
-    this.status.setText(`Gap selected · ${Math.round(selected.gap.elapsedSeconds)} s`);
+    this.status.setText(`Gap selected, ${Math.round(selected.gap.elapsedSeconds)} s`);
     this.status.title = `The endpoints are ${Math.round(selected.gap.directDistanceMeters)} m apart. Adjust the snap distance or preferred path, then apply the green preview.`;
   }
 
@@ -1922,8 +1923,8 @@ export class TrackBuilderController {
     };
   }
 
-  private createSnapRangePreview(section: TrackBuilderSection, selection: TrackBuilderRange): SnapRangePreview {
-    const source = section.sourceCoordinates ?? section.coordinates;
+  private createSnapRangePreview(section: TrackBuilderSection, selection: TrackBuilderSelectionRange): SnapRangePreview {
+    const source = section.sourceCoordinates;
     const originalStart = section.startPosition ?? { segmentIndex: 0, t: 0 };
     const originalEnd = section.endPosition ?? { segmentIndex: source.length - 2, t: 1 };
     const low = comparePositions(selection.start, selection.end) <= 0 ? selection.start : selection.end;
@@ -1932,7 +1933,7 @@ export class TrackBuilderController {
     const selectedEnd = comparePositions(originalStart, originalEnd) <= 0 ? high : low;
     const coordinates = sliceLine(source, selectedStart, selectedEnd);
     const projected = coordinates.map(coordinate => {
-      const point = this.options.map.project(coordinate as [number, number]);
+      const point = this.options.map.project(mapLngLat(coordinate));
 
       return { x: point.x, y: point.y };
     });
@@ -2042,7 +2043,7 @@ export class TrackBuilderController {
       let count = 0;
 
       for (let index = 0; index < sections.length; index++) {
-        const candidateCoordinates = sections[index].sourceCoordinates ?? sections[index].coordinates;
+        const candidateCoordinates = sections[index].sourceCoordinates;
         const connection = this.coordinateLineConnection(coordinate, candidateCoordinates);
 
         if (connection.geographicDistanceMeters > this.snapRadiusMeters) continue;
@@ -2082,7 +2083,7 @@ export class TrackBuilderController {
           sections[left],
           sections[right],
           coordinate => {
-            const point = this.options.map.project(coordinate as [number, number]);
+            const point = this.options.map.project(mapLngLat(coordinate));
 
             return [point.x, point.y];
           },
@@ -2112,8 +2113,8 @@ export class TrackBuilderController {
     let corridorPenalizedEdgeCount = 0;
 
     for (const [candidateIndex, candidatePositions] of positions) {
-      const ordered = [...candidatePositions.entries()].sort((left, right) => this.positionOffset(left[1]) - this.positionOffset(right[1]));
-      const coordinates = sections[candidateIndex].sourceCoordinates ?? sections[candidateIndex].coordinates;
+      const ordered = [...candidatePositions.entries()].sort((left, right) => positionOffset(left[1]) - positionOffset(right[1]));
+      const coordinates = sections[candidateIndex].sourceCoordinates;
 
       for (let index = 1; index < ordered.length; index++) {
         const [leftKey, leftPosition] = ordered[index - 1];
@@ -2208,7 +2209,7 @@ export class TrackBuilderController {
     edges.reverse();
     const routeDistanceMeters = edges.reduce((total, edge) => {
       if (!edge.candidate || !edge.start || !edge.end) return total + edge.weight;
-      const coordinates = edge.candidate.sourceCoordinates ?? edge.candidate.coordinates;
+      const coordinates = edge.candidate.sourceCoordinates;
 
       return total + this.coordinatePathDistance(sliceLine(coordinates, edge.start, edge.end));
     }, 0);
@@ -2237,8 +2238,8 @@ export class TrackBuilderController {
         sourceLayer: run.candidate.sourceLayer,
         start: run.start,
         end: run.end,
-        startCoordinate: interpolateLine(run.candidate.sourceCoordinates ?? run.candidate.coordinates, run.start),
-        endCoordinate: interpolateLine(run.candidate.sourceCoordinates ?? run.candidate.coordinates, run.end),
+        startCoordinate: interpolateLine(run.candidate.sourceCoordinates, run.start),
+        endCoordinate: interpolateLine(run.candidate.sourceCoordinates, run.end),
       })),
     });
 
@@ -2254,15 +2255,15 @@ export class TrackBuilderController {
   }
 
   private maximumPathDeviationPixels(points: readonly TrackBuilderCoordinate[], start: TrackBuilderCoordinate, end: TrackBuilderCoordinate): number {
-    const a = this.options.map.project(start as [number, number]);
-    const b = this.options.map.project(end as [number, number]);
+    const a = this.options.map.project(mapLngLat(start));
+    const b = this.options.map.project(mapLngLat(end));
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const lengthSquared = dx * dx + dy * dy;
     let maximum = 0;
 
     for (const coordinate of points) {
-      const point = this.options.map.project(coordinate as [number, number]);
+      const point = this.options.map.project(mapLngLat(coordinate));
       const t = lengthSquared === 0
         ? 0
         : Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared));
@@ -2274,7 +2275,7 @@ export class TrackBuilderController {
   }
 
   private mapSnapRadiusPixels(point: TrackBuilderMapSnapPoint): number {
-    const lngLat = this.options.map.unproject(point as maplibregl.Point);
+    const lngLat = this.options.map.unproject([point.x, point.y]);
     const offset = this.options.map.project([lngLat.lng, lngLat.lat + this.snapRadiusMeters / 111_320]);
 
     return Math.max(4, Math.min(MAP_SNAP_MAX_RADIUS_PIXELS, Math.hypot(offset.x - point.x, offset.y - point.y)));
@@ -2314,10 +2315,10 @@ export class TrackBuilderController {
 
   private createCandidateIndex(sections: readonly TrackBuilderSection[], radiusPixels: number, bounds?: TrackBuilderCandidateBounds): SnapCandidateIndex {
     const candidates = sections.map(section => {
-      const projected = (section.sourceCoordinates ?? section.coordinates).map(coordinate => {
-        const point = this.options.map.project(coordinate as [number, number]);
+      const projected = section.sourceCoordinates.map(coordinate => {
+        const point = this.options.map.project(mapLngLat(coordinate));
 
-        return [point.x, point.y] as TrackBuilderSelectionPoint;
+        return [point.x, point.y] as TrackBuilderScreenPoint;
       });
 
       return {
@@ -2332,7 +2333,7 @@ export class TrackBuilderController {
 
   private findMapSnapMatch(point: TrackBuilderMapSnapPoint, candidateIndex: SnapCandidateIndex, radiusPixels: number, preferred?: TrackBuilderSection): TrackBuilderMapSnapMatch<TrackBuilderSection> | undefined {
     const radiusMeters = this.snapRadiusMeters;
-    const lngLat = this.options.map.unproject(point as maplibregl.Point);
+    const lngLat = this.options.map.unproject([point.x, point.y]);
     const candidates = trackBuilderCandidatesAt(candidateIndex, [point.x, point.y]);
 
     const match = (candidate: SnapCandidate): (TrackBuilderMapSnapMatch<TrackBuilderSection> & {
@@ -2343,7 +2344,7 @@ export class TrackBuilderController {
         || point.y < candidate.bounds.minY - radiusPixels
         || point.y > candidate.bounds.maxY + radiusPixels) return undefined;
 
-      const candidateCoordinates = candidate.candidate.sourceCoordinates ?? candidate.candidate.coordinates;
+      const candidateCoordinates = candidate.candidate.sourceCoordinates;
       const closest = closestTrackBuilderProjectedPosition([point.x, point.y], candidate.points);
       const position = closest.position;
       const coordinate = interpolateLine(candidateCoordinates, position);
@@ -2382,27 +2383,14 @@ export class TrackBuilderController {
     return closest;
   }
 
-  private clampPositionToSection(position: TrackBuilderLinePosition, section: TrackBuilderSection): TrackBuilderLinePosition {
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
-    const start = section.startPosition ?? { segmentIndex: 0, t: 0 };
-    const end = section.endPosition ?? { segmentIndex: sourceCoordinates.length - 2, t: 1 };
-    const low = comparePositions(start, end) <= 0 ? start : end;
-    const high = comparePositions(start, end) <= 0 ? end : start;
-
-    if (comparePositions(position, low) < 0) return low;
-    if (comparePositions(position, high) > 0) return high;
-
-    return position;
-  }
-
   // A local snap selection around the click, both handles visibly apart.
-  private centeredSelectionRange(section: TrackBuilderSection, center: TrackBuilderLinePosition): { start: TrackBuilderLinePosition; end: TrackBuilderLinePosition } {
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
+  private centeredSelectionRange(section: TrackBuilderSection, center: TrackBuilderLinePosition): TrackBuilderSelectionRange {
+    const sourceCoordinates = section.sourceCoordinates;
     const sectionStart = section.startPosition ?? { segmentIndex: 0, t: 0 };
     const sectionEnd = section.endPosition ?? { segmentIndex: sourceCoordinates.length - 2, t: 1 };
-    const lowBound = Math.min(this.positionOffset(sectionStart), this.positionOffset(sectionEnd));
-    const highBound = Math.max(this.positionOffset(sectionStart), this.positionOffset(sectionEnd));
-    const centerOffset = Math.max(lowBound, Math.min(highBound, this.positionOffset(center)));
+    const lowBound = Math.min(positionOffset(sectionStart), positionOffset(sectionEnd));
+    const highBound = Math.max(positionOffset(sectionStart), positionOffset(sectionEnd));
+    const centerOffset = Math.max(lowBound, Math.min(highBound, positionOffset(center)));
     let low = Math.max(lowBound, Math.floor(centerOffset));
     let high = Math.min(highBound, Math.ceil(centerOffset));
 
@@ -2413,8 +2401,8 @@ export class TrackBuilderController {
       if (high < highBound) high = Math.min(highBound, high + 1);
     }
 
-    const lowPosition = this.offsetPosition(low, sourceCoordinates.length);
-    const highPosition = this.offsetPosition(high, sourceCoordinates.length);
+    const lowPosition = offsetPosition(low, sourceCoordinates.length);
+    const highPosition = offsetPosition(high, sourceCoordinates.length);
 
     return comparePositions(sectionStart, sectionEnd) <= 0
       ? { start: lowPosition, end: highPosition }
@@ -2448,23 +2436,9 @@ export class TrackBuilderController {
     this.status.setText('Track direction reversed');
   }
 
-  private positionOffset(position: TrackBuilderLinePosition): number {
-    return position.segmentIndex + position.t;
-  }
-
-  private offsetPosition(offset: number, coordinateCount: number): TrackBuilderLinePosition {
-    const maximum = coordinateCount - 1;
-    const clamped = Math.max(0, Math.min(maximum, offset));
-
-    if (clamped >= maximum) return { segmentIndex: maximum - 1, t: 1 };
-    const segmentIndex = Math.floor(clamped);
-
-    return { segmentIndex, t: clamped - segmentIndex };
-  }
-
   private positionScreenDistance(coordinates: readonly TrackBuilderCoordinate[], a: number, b: number): number {
-    const first = this.options.map.project(interpolateLine(coordinates, this.offsetPosition(a, coordinates.length)) as [number, number]);
-    const second = this.options.map.project(interpolateLine(coordinates, this.offsetPosition(b, coordinates.length)) as [number, number]);
+    const first = this.options.map.project(mapLngLat(interpolateLine(coordinates, offsetPosition(a, coordinates.length))));
+    const second = this.options.map.project(mapLngLat(interpolateLine(coordinates, offsetPosition(b, coordinates.length))));
 
     return Math.hypot(first.x - second.x, first.y - second.y);
   }
@@ -2510,7 +2484,7 @@ export class TrackBuilderController {
 
     if (sectionIndex < 0) return { sections, retained: [] };
     const section = sections[sectionIndex];
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
+    const sourceCoordinates = section.sourceCoordinates;
     const originalStart = section.startPosition ?? { segmentIndex: 0, t: 0 };
     const originalEnd = section.endPosition ?? { segmentIndex: sourceCoordinates.length - 2, t: 1 };
     const selectedLow = comparePositions(selection.start, selection.end) <= 0 ? selection.start : selection.end;
@@ -2577,7 +2551,7 @@ export class TrackBuilderController {
       return copy;
     };
 
-    if (!left?.sourceCoordinates || !left.startPosition || !left.endPosition || !right.sourceCoordinates || !right.startPosition || !right.endPosition) return disconnected();
+    if (!left?.startPosition || !left.endPosition || !right.startPosition || !right.endPosition) return disconnected();
     const connection = this.closestLineConnection(left.sourceCoordinates, right.sourceCoordinates);
     const leftJunction = interpolateLine(left.sourceCoordinates, connection.a);
     const rightJunction = interpolateLine(right.sourceCoordinates, connection.b);
@@ -2625,7 +2599,7 @@ export class TrackBuilderController {
     startOverride?: TrackBuilderCoordinate,
     endOverride?: TrackBuilderCoordinate,
   ): TrackBuilderSection {
-    const coordinates = sliceLine(section.sourceCoordinates ?? section.coordinates, start, end);
+    const coordinates = sliceLine(section.sourceCoordinates, start, end);
 
     if (startOverride) coordinates[0] = startOverride;
     if (endOverride) coordinates[coordinates.length - 1] = endOverride;
@@ -2654,7 +2628,7 @@ export class TrackBuilderController {
     const existing = getTrackBuilderHistory(this.key).draft.sections;
 
     if (existing.length === 0) return { section };
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
+    const sourceCoordinates = section.sourceCoordinates;
     const continuation = pointer ? this.continuationFromDraftEndpoint(section, existing, pointer) : undefined;
 
     if (continuation) return continuation;
@@ -2673,22 +2647,22 @@ export class TrackBuilderController {
 
     if (endOffset - startOffset <= 1e-6) return undefined;
 
-    const start = this.offsetPosition(startOffset, sourceCoordinates.length);
-    const end = this.offsetPosition(endOffset, sourceCoordinates.length);
+    const start = offsetPosition(startOffset, sourceCoordinates.length);
+    const end = offsetPosition(endOffset, sourceCoordinates.length);
     const clipped = this.sectionBetween(section, start, end);
     const coordinates = [...clipped.coordinates];
     // Use the known-covered side of the transition. Rechecking the refined midpoint can land a
     // fraction outside the tolerance and lose a junction that was already positively identified.
     const startContact = clip.startTransition
       ? this.closestDraftOverlap(
-        interpolateLine(sourceCoordinates, this.offsetPosition(clip.startTransition.coveredOffset, sourceCoordinates.length)),
+        interpolateLine(sourceCoordinates, offsetPosition(clip.startTransition.coveredOffset, sourceCoordinates.length)),
         existing,
         clip.startTransition.coveredBy,
       )
       : undefined;
     const endContact = clip.endTransition
       ? this.closestDraftOverlap(
-        interpolateLine(sourceCoordinates, this.offsetPosition(clip.endTransition.coveredOffset, sourceCoordinates.length)),
+        interpolateLine(sourceCoordinates, offsetPosition(clip.endTransition.coveredOffset, sourceCoordinates.length)),
         existing,
         clip.endTransition.coveredBy,
       )
@@ -2718,7 +2692,7 @@ export class TrackBuilderController {
   }
 
   private continuationFromDraftEndpoint(section: TrackBuilderSection, existing: readonly TrackBuilderSection[], pointer: maplibregl.Point): ClippedAddedSection | undefined {
-    const source = section.sourceCoordinates ?? section.coordinates;
+    const source = section.sourceCoordinates;
     const first = existing[0];
     const last = existing[existing.length - 1];
     const routeStart = first?.coordinates[0];
@@ -2731,10 +2705,10 @@ export class TrackBuilderController {
       { endpoint: 'end' as const, section: last, coordinate: routeEnd },
     ];
     const candidates = endpoints.map(endpoint => {
-      const endpointPoint = this.options.map.project(endpoint.coordinate as [number, number]);
+      const endpointPoint = this.options.map.project(mapLngLat(endpoint.coordinate));
       const connection = this.positionOnLine(endpointPoint, source, pointerPosition);
       const connectionCoordinate = interpolateLine(source, connection);
-      const connectionPoint = this.options.map.project(connectionCoordinate as [number, number]);
+      const connectionPoint = this.options.map.project(mapLngLat(connectionCoordinate));
 
       return {
         ...endpoint,
@@ -2824,8 +2798,8 @@ export class TrackBuilderController {
       ? Math.min(coordinates.length - 1, 3)
       : Math.max(0, coordinates.length - 4);
     const coordinate = coordinates[endpointIndex];
-    const point = this.options.map.project(coordinate as [number, number]);
-    const reference = this.options.map.project(coordinates[referenceIndex] as [number, number]);
+    const point = this.options.map.project(mapLngLat(coordinate));
+    const reference = this.options.map.project(mapLngLat(coordinates[referenceIndex]));
     const tangentX = point.x - reference.x;
     const tangentY = point.y - reference.y;
     const tangentLength = Math.hypot(tangentX, tangentY);
@@ -2839,7 +2813,7 @@ export class TrackBuilderController {
 
       for (const side of ['start', 'end'] as const) {
         const target = side === 'start' ? section.coordinates[0] : section.coordinates[section.coordinates.length - 1];
-        const targetPoint = this.options.map.project(target as [number, number]);
+        const targetPoint = this.options.map.project(mapLngLat(target));
         const dx = targetPoint.x - point.x;
         const dy = targetPoint.y - point.y;
         const targetLength = Math.hypot(dx, dy);
@@ -2974,8 +2948,8 @@ export class TrackBuilderController {
     const samples: TrackOverlapSample[] = [];
 
     for (let index = 1; index < coordinates.length; index++) {
-      const a = this.options.map.project(coordinates[index - 1] as [number, number]);
-      const b = this.options.map.project(coordinates[index] as [number, number]);
+      const a = this.options.map.project(mapLngLat(coordinates[index - 1]));
+      const b = this.options.map.project(mapLngLat(coordinates[index]));
       const count = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / ADD_OVERLAP_SAMPLE_SPACING_PIXELS));
       const firstStep = index === 1 ? 0 : 1;
 
@@ -3002,7 +2976,7 @@ export class TrackBuilderController {
 
     for (let iteration = 0; iteration < 10; iteration++) {
       const middle = (covered + uncovered) / 2;
-      const coordinate = interpolateLine(coordinates, this.offsetPosition(middle, coordinates.length));
+      const coordinate = interpolateLine(coordinates, offsetPosition(middle, coordinates.length));
 
       if (this.closestDraftOverlap(coordinate, existing)) covered = middle;
       else uncovered = middle;
@@ -3012,7 +2986,7 @@ export class TrackBuilderController {
   }
 
   private closestDraftOverlap(coordinate: TrackBuilderCoordinate, existing: readonly TrackBuilderSection[], preferredSectionId?: string): DraftOverlapContact | undefined {
-    const point = this.options.map.project(coordinate as [number, number]);
+    const point = this.options.map.project(mapLngLat(coordinate));
     let best: DraftOverlapContact | undefined;
 
     for (const section of existing) {
@@ -3020,7 +2994,7 @@ export class TrackBuilderController {
       if (section.coordinates.length < 2) continue;
       const position = this.positionOnLine(point, section.coordinates);
       const projected = interpolateLine(section.coordinates, position);
-      const projectedPoint = this.options.map.project(projected as [number, number]);
+      const projectedPoint = this.options.map.project(mapLngLat(projected));
       const candidate: DraftOverlapContact = {
         section,
         position,
@@ -3039,16 +3013,16 @@ export class TrackBuilderController {
   }
 
   private sectionBetween(section: TrackBuilderSection, start: TrackBuilderLinePosition, end: TrackBuilderLinePosition): TrackBuilderSection {
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
+    const sourceCoordinates = section.sourceCoordinates;
 
     return { ...section, id: `${section.id}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`, sourceFeatureKey: section.sourceFeatureKey ?? section.id, sourceCoordinates, startPosition: start, endPosition: end, coordinates: sliceLine(sourceCoordinates, start, end) };
   }
 
-  private positionOnLine(point: maplibregl.Point, coordinates: readonly TrackBuilderCoordinate[], reference?: TrackBuilderLinePosition): TrackBuilderLinePosition {
+  private positionOnLine(point: TrackBuilderMapSnapPoint, coordinates: readonly TrackBuilderCoordinate[], reference?: TrackBuilderLinePosition): TrackBuilderLinePosition {
     const projected = coordinates.map(coordinate => {
-      const screenPoint = this.options.map.project(coordinate as [number, number]);
+      const screenPoint = this.options.map.project(mapLngLat(coordinate));
 
-      return [screenPoint.x, screenPoint.y] as TrackBuilderSelectionPoint;
+      return [screenPoint.x, screenPoint.y] as TrackBuilderScreenPoint;
     });
 
     return prioritizeTrackBuilderVertexPosition(
@@ -3057,18 +3031,13 @@ export class TrackBuilderController {
     );
   }
 
-  private closestLineConnection(a: readonly TrackBuilderCoordinate[], b: readonly TrackBuilderCoordinate[]): {
-    readonly a: TrackBuilderLinePosition;
-    readonly b: TrackBuilderLinePosition;
-    readonly screenDistancePixels: number;
-    readonly geographicDistanceMeters: number;
-  } {
-    let best: { a: TrackBuilderLinePosition; b: TrackBuilderLinePosition; screenDistancePixels: number; geographicDistanceMeters: number } | undefined;
+  private closestLineConnection(a: readonly TrackBuilderCoordinate[], b: readonly TrackBuilderCoordinate[]): TrackBuilderJunctionConnection {
+    let best: TrackBuilderJunctionConnection | undefined;
     const consider = (aPosition: TrackBuilderLinePosition, bPosition: TrackBuilderLinePosition) => {
       const aCoordinate = interpolateLine(a, aPosition);
       const bCoordinate = interpolateLine(b, bPosition);
-      const aPoint = this.options.map.project(aCoordinate as [number, number]);
-      const bPoint = this.options.map.project(bCoordinate as [number, number]);
+      const aPoint = this.options.map.project(mapLngLat(aCoordinate));
+      const bPoint = this.options.map.project(mapLngLat(bCoordinate));
       const candidate = {
         a: aPosition,
         b: bPosition,
@@ -3081,14 +3050,14 @@ export class TrackBuilderController {
     const cross = (x1: number, y1: number, x2: number, y2: number) => x1 * y2 - y1 * x2;
 
     for (let aIndex = 1; aIndex < a.length; aIndex++) {
-      const aStart = this.options.map.project(a[aIndex - 1] as [number, number]);
-      const aEnd = this.options.map.project(a[aIndex] as [number, number]);
+      const aStart = this.options.map.project(mapLngLat(a[aIndex - 1]));
+      const aEnd = this.options.map.project(mapLngLat(a[aIndex]));
       const aDx = aEnd.x - aStart.x;
       const aDy = aEnd.y - aStart.y;
 
       for (let bIndex = 1; bIndex < b.length; bIndex++) {
-        const bStart = this.options.map.project(b[bIndex - 1] as [number, number]);
-        const bEnd = this.options.map.project(b[bIndex] as [number, number]);
+        const bStart = this.options.map.project(mapLngLat(b[bIndex - 1]));
+        const bEnd = this.options.map.project(mapLngLat(b[bIndex]));
         const bDx = bEnd.x - bStart.x;
         const bDy = bEnd.y - bStart.y;
         const denominator = cross(aDx, aDy, bDx, bDy);
@@ -3110,12 +3079,12 @@ export class TrackBuilderController {
     a.forEach((coordinate, index) => {
       const aPosition = index === a.length - 1 ? { segmentIndex: index - 1, t: 1 } : { segmentIndex: index, t: 0 };
 
-      consider(aPosition, this.positionOnLine(this.options.map.project(coordinate as [number, number]), b));
+      consider(aPosition, this.positionOnLine(this.options.map.project(mapLngLat(coordinate)), b));
     });
     b.forEach((coordinate, index) => {
       const bPosition = index === b.length - 1 ? { segmentIndex: index - 1, t: 1 } : { segmentIndex: index, t: 0 };
 
-      consider(this.positionOnLine(this.options.map.project(coordinate as [number, number]), a), bPosition);
+      consider(this.positionOnLine(this.options.map.project(mapLngLat(coordinate)), a), bPosition);
     });
 
     return best!;
@@ -3126,10 +3095,10 @@ export class TrackBuilderController {
     readonly screenDistancePixels: number;
     readonly geographicDistanceMeters: number;
   } {
-    const point = this.options.map.project(coordinate as [number, number]);
+    const point = this.options.map.project(mapLngLat(coordinate));
     const position = this.positionOnLine(point, line);
     const projected = interpolateLine(line, position);
-    const projectedPoint = this.options.map.project(projected as [number, number]);
+    const projectedPoint = this.options.map.project(mapLngLat(projected));
 
     return {
       position,
@@ -3138,24 +3107,19 @@ export class TrackBuilderController {
     };
   }
 
-  private isContiguousConnection(connection: { readonly screenDistancePixels: number; readonly geographicDistanceMeters: number }): boolean {
+  private isContiguousConnection(connection: Pick<TrackBuilderJunctionConnection, 'screenDistancePixels' | 'geographicDistanceMeters'>): boolean {
     return connection.screenDistancePixels <= CONTIGUOUS_MAX_SCREEN_DISTANCE_PIXELS
       && connection.geographicDistanceMeters <= CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS;
   }
 
   private resolveSectionConnection(a: TrackBuilderSection, b: TrackBuilderSection): {
-    readonly connection: {
-      readonly a: TrackBuilderLinePosition;
-      readonly b: TrackBuilderLinePosition;
-      readonly screenDistancePixels: number;
-      readonly geographicDistanceMeters: number;
-    };
+    readonly connection: TrackBuilderJunctionConnection;
     readonly connected: boolean;
     readonly clusteredJunction: boolean;
   } {
     const exact = this.closestLineConnection(
-      a.sourceCoordinates ?? a.coordinates,
-      b.sourceCoordinates ?? b.coordinates,
+      a.sourceCoordinates,
+      b.sourceCoordinates,
     );
     const gradeCompatible = !this.options.config.respectGradeSeparation
       || areTrackBuilderJunctionSectionsCompatible(a, b);
@@ -3164,11 +3128,19 @@ export class TrackBuilderController {
       return { connection: exact, connected: true, clusteredJunction: false };
     }
 
-    const junction = closestCompatibleTrackBuilderJunction(
+    const junction = this.closestCompatibleJunction(a, b);
+
+    return junction
+      ? { connection: junction, connected: true, clusteredJunction: true }
+      : { connection: exact, connected: false, clusteredJunction: false };
+  }
+
+  private closestCompatibleJunction(a: TrackBuilderSection, b: TrackBuilderSection) {
+    return closestCompatibleTrackBuilderJunction(
       a,
       b,
       coordinate => {
-        const point = this.options.map.project(coordinate as [number, number]);
+        const point = this.options.map.project(mapLngLat(coordinate));
 
         return [point.x, point.y];
       },
@@ -3177,24 +3149,16 @@ export class TrackBuilderController {
       JUNCTION_MAX_GEOGRAPHIC_DISTANCE_METERS,
       this.options.config.respectGradeSeparation,
     );
-
-    return junction
-      ? { connection: junction, connected: true, clusteredJunction: true }
-      : { connection: exact, connected: false, clusteredJunction: false };
   }
 
-  private resolveSectionAnchorConnection(
-    anchor: TrackBuilderCoordinate,
-    source: TrackBuilderSection,
-    candidate: TrackBuilderSection,
-  ): {
+  private resolveSectionAnchorConnection(anchor: TrackBuilderCoordinate, source: TrackBuilderSection, candidate: TrackBuilderSection): {
     readonly position: TrackBuilderLinePosition;
     readonly screenDistancePixels: number;
     readonly geographicDistanceMeters: number;
     readonly connected: boolean;
     readonly clusteredJunction: boolean;
   } {
-    const candidateCoordinates = candidate.sourceCoordinates ?? candidate.coordinates;
+    const candidateCoordinates = candidate.sourceCoordinates;
     const exact = this.coordinateLineConnection(anchor, candidateCoordinates);
     const gradeCompatible = !this.options.config.respectGradeSeparation
       || areTrackBuilderJunctionSectionsCompatible(source, candidate);
@@ -3203,25 +3167,13 @@ export class TrackBuilderController {
       return { ...exact, connected: true, clusteredJunction: false };
     }
 
-    const junction = closestCompatibleTrackBuilderJunction(
-      source,
-      candidate,
-      coordinate => {
-        const point = this.options.map.project(coordinate as [number, number]);
-
-        return [point.x, point.y];
-      },
-      (a, b) => DistanceCalculator.haversineDistanceMeters(a[1], a[0], b[1], b[0]),
-      JUNCTION_MAX_SCREEN_DISTANCE_PIXELS,
-      JUNCTION_MAX_GEOGRAPHIC_DISTANCE_METERS,
-      this.options.config.respectGradeSeparation,
-    );
+    const junction = this.closestCompatibleJunction(source, candidate);
 
     if (junction) {
-      const sourceCoordinates = source.sourceCoordinates ?? source.coordinates;
+      const sourceCoordinates = source.sourceCoordinates;
       const sourceJunction = interpolateLine(sourceCoordinates, junction.a);
-      const anchorPoint = this.options.map.project(anchor as [number, number]);
-      const junctionPoint = this.options.map.project(sourceJunction as [number, number]);
+      const anchorPoint = this.options.map.project(mapLngLat(anchor));
+      const junctionPoint = this.options.map.project(mapLngLat(sourceJunction));
       const anchorScreenDistance = Math.hypot(anchorPoint.x - junctionPoint.x, anchorPoint.y - junctionPoint.y);
       const anchorGeographicDistance = DistanceCalculator.haversineDistanceMeters(anchor[1], anchor[0], sourceJunction[1], sourceJunction[0]);
 
@@ -3253,8 +3205,8 @@ export class TrackBuilderController {
       const selected = sections.find(section => section.id === this.snapSelection?.sectionId);
 
       if (selected) {
-        this.handleMarkers.push(this.createRangeMarker(selected, this.snapSelection, 'start', 'snap'));
-        this.handleMarkers.push(this.createRangeMarker(selected, this.snapSelection, 'end', 'snap'));
+        this.handleMarkers.push(this.createRangeMarker(selected, { action: 'snap', selection: this.snapSelection }, 'start'));
+        this.handleMarkers.push(this.createRangeMarker(selected, { action: 'snap', selection: this.snapSelection }, 'end'));
       }
 
       return;
@@ -3265,8 +3217,8 @@ export class TrackBuilderController {
         const selected = sections.find(section => section.id === selection.sectionId);
 
         if (!selected) continue;
-        this.handleMarkers.push(this.createRangeMarker(selected, selection, 'start', 'delete'));
-        this.handleMarkers.push(this.createRangeMarker(selected, selection, 'end', 'delete'));
+        this.handleMarkers.push(this.createRangeMarker(selected, { action: 'delete', selection }, 'start'));
+        this.handleMarkers.push(this.createRangeMarker(selected, { action: 'delete', selection }, 'end'));
       }
 
       return;
@@ -3275,8 +3227,8 @@ export class TrackBuilderController {
     const first = sections[0];
     const last = sections[sections.length - 1];
 
-    if (first?.sourceCoordinates && first.startPosition) this.handleMarkers.push(this.createEndpointMarker(first, 'start'));
-    if (last?.sourceCoordinates && last.endPosition) this.handleMarkers.push(this.createEndpointMarker(last, 'end'));
+    if (first?.startPosition) this.handleMarkers.push(this.createEndpointMarker(first, 'start'));
+    if (last?.endPosition) this.handleMarkers.push(this.createEndpointMarker(last, 'end'));
   }
 
   private createDirectEndpointMarker(anchor: DirectEndpointAnchor): maplibregl.Marker {
@@ -3297,12 +3249,13 @@ export class TrackBuilderController {
     });
 
     return new this.options.Marker({ element, anchor: 'center' })
-      .setLngLat(anchor.coordinate as [number, number])
+      .setLngLat(mapLngLat(anchor.coordinate))
       .addTo(this.options.map);
   }
 
-  private createRangeMarker(section: TrackBuilderSection, selection: DeleteSelection, boundary: 'start' | 'end', action: 'delete' | 'snap'): maplibregl.Marker {
-    const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
+  private createRangeMarker(section: TrackBuilderSection, target: RangeMarkerTarget, boundary: 'start' | 'end'): maplibregl.Marker {
+    const { action, selection } = target;
+    const sourceCoordinates = section.sourceCoordinates;
     const position = selection[boundary];
     const initialCoordinate = interpolateLine(sourceCoordinates, position);
     const element = this.options.container.createDiv();
@@ -3310,22 +3263,22 @@ export class TrackBuilderController {
     element.className = `places-track-builder-handle is-${action} is-${action}-${boundary}`;
     element.setAttribute('aria-label', `Drag ${boundary} of portion to ${action}`);
     const marker = new this.options.Marker({ element, draggable: true, anchor: 'center' })
-      .setLngLat(initialCoordinate as [number, number])
+      .setLngLat(mapLngLat(initialCoordinate))
       .addTo(this.options.map);
-    let projectedSource: TrackBuilderSelectionPoint[] = [];
+    let projectedSource: TrackBuilderScreenPoint[] = [];
     let projectedOffsets: number[] = [];
-    let previousDragPoint = this.options.map.project(initialCoordinate as [number, number]);
+    let previousDragPoint = this.options.map.project(mapLngLat(initialCoordinate));
     let previousSnapPosition = position;
-    let draggedSnapRanges: TrackBuilderRange[] = [];
+    let draggedSnapRanges: TrackBuilderSelectionRange[] = [];
 
     marker.on('dragstart', () => {
-      if (action === 'snap') {
-        const snapSelection = selection as SnapSelection;
+      if (target.action === 'snap') {
+        const snapSelection = target.selection;
 
         projectedSource = sourceCoordinates.map(coordinate => {
-          const point = this.options.map.project(coordinate as [number, number]);
+          const point = this.options.map.project(mapLngLat(coordinate));
 
-          return [point.x, point.y] as TrackBuilderSelectionPoint;
+          return [point.x, point.y] as TrackBuilderScreenPoint;
         });
         projectedOffsets = [0];
 
@@ -3359,32 +3312,32 @@ export class TrackBuilderController {
 
       if (action === 'delete') {
         const projected = this.positionOnLine(pointer, sourceCoordinates, selection[boundary]);
-        const clamped = this.clampPositionToSection(projected, section);
+        const clamped = clampPositionToSection(projected, section);
 
         selection[boundary] = clamped;
-        marker.setLngLat(interpolateLine(sourceCoordinates, clamped) as [number, number]);
+        marker.setLngLat(mapLngLat(interpolateLine(sourceCoordinates, clamped)));
         this.updateDeletePreview();
 
         return;
       }
 
-      const snapSelection = selection as SnapSelection;
+      const snapSelection = target.selection;
       const distance = Math.hypot(pointer.x - previousDragPoint.x, pointer.y - previousDragPoint.y);
       const sampleCount = Math.max(1, Math.ceil(distance / 4));
-      let sampleStart: TrackBuilderSelectionPoint = [previousDragPoint.x, previousDragPoint.y];
+      let sampleStart: TrackBuilderScreenPoint = [previousDragPoint.x, previousDragPoint.y];
 
       for (let sampleIndex = 1; sampleIndex <= sampleCount; sampleIndex++) {
         const fraction = sampleIndex / sampleCount;
-        const sample: TrackBuilderSelectionPoint = [
+        const sample: TrackBuilderScreenPoint = [
           previousDragPoint.x + (pointer.x - previousDragPoint.x) * fraction,
           previousDragPoint.y + (pointer.y - previousDragPoint.y) * fraction,
         ];
         const projected = closestTrackBuilderLinePosition(sample, projectedSource, previousSnapPosition);
-        const clamped = this.clampPositionToSection(projected, section);
-        const sourceArcPixels = Math.abs(this.projectedPositionOffset(projectedSource, projectedOffsets, clamped)
-          - this.projectedPositionOffset(projectedSource, projectedOffsets, previousSnapPosition));
-        const previousScreen = this.projectedPositionPoint(projectedSource, previousSnapPosition);
-        const currentScreen = this.projectedPositionPoint(projectedSource, clamped);
+        const clamped = clampPositionToSection(projected, section);
+        const sourceArcPixels = Math.abs(projectedPositionOffset(projectedSource, projectedOffsets, clamped)
+          - projectedPositionOffset(projectedSource, projectedOffsets, previousSnapPosition));
+        const previousScreen = interpolateLine(projectedSource, previousSnapPosition);
+        const currentScreen = interpolateLine(projectedSource, clamped);
         const directScreenPixels = Math.hypot(currentScreen[0] - previousScreen[0], currentScreen[1] - previousScreen[1]);
         const pointerStepPixels = Math.hypot(sample[0] - sampleStart[0], sample[1] - sampleStart[1]);
 
@@ -3408,7 +3361,7 @@ export class TrackBuilderController {
       selection[boundary] = previousSnapPosition;
       snapSelection.ranges = draggedSnapRanges;
       previousDragPoint = pointer;
-      marker.setLngLat(interpolateLine(sourceCoordinates, previousSnapPosition) as [number, number]);
+      marker.setLngLat(mapLngLat(interpolateLine(sourceCoordinates, previousSnapPosition)));
       this.updateSnapSelectionDisplay('Release the boundary to update the preview.');
     });
     marker.on('dragend', () => {
@@ -3417,7 +3370,7 @@ export class TrackBuilderController {
         : this.snapSelection === selection;
 
       if (!stillSelected) return;
-      if (action === 'snap') this.normalizeSnapSelection(section, selection as SnapSelection);
+      if (target.action === 'snap') this.normalizeSnapSelection(section, target.selection);
       logger.scope('TrackBuilder').debug(`${action} boundary adjusted`, {
         draftKey: this.key,
         boundary,
@@ -3432,39 +3385,23 @@ export class TrackBuilderController {
     return marker;
   }
 
-  private projectedPositionOffset(points: readonly TrackBuilderSelectionPoint[], offsets: readonly number[], position: TrackBuilderLinePosition): number {
-    const index = Math.max(0, Math.min(points.length - 2, position.segmentIndex));
-    const a = points[index];
-    const b = points[index + 1];
-
-    return offsets[index] + Math.hypot(b[0] - a[0], b[1] - a[1]) * position.t;
-  }
-
-  private projectedPositionPoint(points: readonly TrackBuilderSelectionPoint[], position: TrackBuilderLinePosition): TrackBuilderSelectionPoint {
-    const index = Math.max(0, Math.min(points.length - 2, position.segmentIndex));
-    const a = points[index];
-    const b = points[index + 1];
-
-    return [a[0] + (b[0] - a[0]) * position.t, a[1] + (b[1] - a[1]) * position.t];
-  }
-
   private createEndpointMarker(section: TrackBuilderSection, endpoint: 'start' | 'end'): maplibregl.Marker {
     const element = this.options.container.createDiv();
 
     element.className = `places-track-builder-handle is-${endpoint}`;
     element.setAttribute('aria-label', `Drag ${endpoint} of selected section`);
     const initialCoordinate = endpoint === 'start'
-      ? section.startCoordinateOverride ?? interpolateLine(section.sourceCoordinates!, section.startPosition!)
-      : section.endCoordinateOverride ?? interpolateLine(section.sourceCoordinates!, section.endPosition!);
+      ? section.startCoordinateOverride ?? interpolateLine(section.sourceCoordinates, section.startPosition!)
+      : section.endCoordinateOverride ?? interpolateLine(section.sourceCoordinates, section.endPosition!);
     const marker = new this.options.Marker({ element, draggable: true, anchor: 'center' })
-      .setLngLat(initialCoordinate as [number, number])
+      .setLngLat(mapLngLat(initialCoordinate))
       .addTo(this.options.map);
     let preview = section;
     let trace: DragTraceRun[] = [];
     let lastTraceCoordinate: TrackBuilderCoordinate | undefined;
     let lastRejectedTransition = '';
     let lastEquivalentSourceCandidate = '';
-    let previousDragPoint = this.options.map.project(initialCoordinate as [number, number]);
+    let previousDragPoint = this.options.map.project(mapLngLat(initialCoordinate));
     let dragCandidateIndex: SnapCandidateIndex | undefined;
     let canceled = false;
 
@@ -3474,7 +3411,7 @@ export class TrackBuilderController {
       lastTraceCoordinate = undefined;
       lastRejectedTransition = '';
       lastEquivalentSourceCandidate = '';
-      previousDragPoint = this.options.map.project(initialCoordinate as [number, number]);
+      previousDragPoint = this.options.map.project(mapLngLat(initialCoordinate));
       dragCandidateIndex = this.visibleCandidateIndex(10);
       logger.scope('TrackBuilder').debug('endpoint drag started', {
         draftKey: this.key,
@@ -3487,7 +3424,7 @@ export class TrackBuilderController {
       this.cancelActiveDrag = () => {
         canceled = true;
         trace = [];
-        marker.setLngLat(initialCoordinate as [number, number]);
+        marker.setLngLat(mapLngLat(initialCoordinate));
         this.setSourceData(HOVER_SOURCE, []);
         this.setSourceData(DRAFT_SOURCE, getTrackBuilderHistory(this.key).draft.sections);
         this.status.setText('Drag canceled');
@@ -3508,14 +3445,14 @@ export class TrackBuilderController {
         const samplePoint = {
           x: previousDragPoint.x + (dragPoint.x - previousDragPoint.x) * fraction,
           y: previousDragPoint.y + (dragPoint.y - previousDragPoint.y) * fraction,
-        } as maplibregl.Point;
+        };
         const candidate = this.findCandidateAt(samplePoint, trace[trace.length - 1]?.candidate, 8, dragCandidateIndex);
 
         if (candidate) {
-          const candidateCoordinates = candidate.sourceCoordinates ?? candidate.coordinates;
+          const candidateCoordinates = candidate.sourceCoordinates;
           const candidatePosition = this.positionOnLine(samplePoint, candidateCoordinates);
           const candidateCoordinate = interpolateLine(candidateCoordinates, candidatePosition);
-          const sourceConnection = this.coordinateLineConnection(candidateCoordinate, section.sourceCoordinates!);
+          const sourceConnection = this.coordinateLineConnection(candidateCoordinate, section.sourceCoordinates);
           const matchingIdentity = this.isSectionSource(candidate, section);
 
           if (shouldTrimEndpointToCurrentSource(
@@ -3550,14 +3487,14 @@ export class TrackBuilderController {
 
         if (!candidate || !tracing) continue;
         returnedToSource = undefined;
-        let position = this.positionOnLine(samplePoint, candidate.sourceCoordinates ?? candidate.coordinates);
+        let position = this.positionOnLine(samplePoint, candidate.sourceCoordinates);
         const last = trace[trace.length - 1];
 
         if (last?.candidate.id === candidate.id) {
           last.end = position;
-          lastTraceCoordinate = interpolateLine(candidate.sourceCoordinates ?? candidate.coordinates, position);
+          lastTraceCoordinate = interpolateLine(candidate.sourceCoordinates, position);
         } else {
-          const candidateCoordinates = candidate.sourceCoordinates ?? candidate.coordinates;
+          const candidateCoordinates = candidate.sourceCoordinates;
           const resolution = last
             ? this.resolveSectionConnection(last.candidate, candidate)
             : this.resolveSectionAnchorConnection(initialCoordinate, section, candidate);
@@ -3587,7 +3524,7 @@ export class TrackBuilderController {
           lastRejectedTransition = '';
           trace.push({ candidate, start: position, end: position });
           lastTraceCoordinate = interpolateLine(candidateCoordinates, position);
-          const sampledPointer = this.options.map.unproject(samplePoint);
+          const sampledPointer = this.options.map.unproject([samplePoint.x, samplePoint.y]);
 
           logger.scope('TrackBuilder').debug('drag entered feature', {
             draftKey: this.key,
@@ -3611,26 +3548,26 @@ export class TrackBuilderController {
         const sections = getTrackBuilderHistory(this.key).draft.sections.map(current => current.id === section.id ? preview : current);
 
         this.setSourceData(DRAFT_SOURCE, sections);
-        marker.setLngLat((endpoint === 'start' ? preview.coordinates[0] : preview.coordinates[preview.coordinates.length - 1]) as [number, number]);
+        marker.setLngLat(mapLngLat(endpoint === 'start' ? preview.coordinates[0] : preview.coordinates[preview.coordinates.length - 1]));
         this.setSourceData(HOVER_SOURCE, []);
 
         return;
       }
 
       if (trace.length > 0 && lastTraceCoordinate) {
-        marker.setLngLat(lastTraceCoordinate as [number, number]);
+        marker.setLngLat(mapLngLat(lastTraceCoordinate));
         this.setSourceData(HOVER_SOURCE, this.buildTraceSections(trace, section, endpoint));
 
         return;
       }
 
-      const position = this.positionOnLine(this.options.map.project(marker.getLngLat()), section.sourceCoordinates!);
+      const position = this.positionOnLine(this.options.map.project(marker.getLngLat()), section.sourceCoordinates);
 
       preview = this.endpointPreview(section, endpoint, position);
       const sections = getTrackBuilderHistory(this.key).draft.sections.map(current => current.id === section.id ? preview : current);
 
       this.setSourceData(DRAFT_SOURCE, sections);
-      marker.setLngLat((endpoint === 'start' ? preview.coordinates[0] : preview.coordinates[preview.coordinates.length - 1]) as [number, number]);
+      marker.setLngLat(mapLngLat(endpoint === 'start' ? preview.coordinates[0] : preview.coordinates[preview.coordinates.length - 1]));
     });
     marker.on('dragend', () => {
       this.cancelActiveDrag = undefined;
@@ -3679,8 +3616,8 @@ export class TrackBuilderController {
 
   private endpointPreview(section: TrackBuilderSection, endpoint: 'start' | 'end', position: TrackBuilderLinePosition): TrackBuilderSection {
     const coordinates = endpoint === 'start'
-      ? sliceLine(section.sourceCoordinates!, position, section.endPosition!)
-      : sliceLine(section.sourceCoordinates!, section.startPosition!, position);
+      ? sliceLine(section.sourceCoordinates, position, section.endPosition!)
+      : sliceLine(section.sourceCoordinates, section.startPosition!, position);
     const snap = this.findEndpointSnap(endpoint === 'start' ? coordinates[0] : coordinates[coordinates.length - 1], section.id);
 
     if (snap) coordinates[endpoint === 'start' ? 0 : coordinates.length - 1] = snap;
@@ -3728,7 +3665,7 @@ export class TrackBuilderController {
     const first = resolvedTrace[0];
 
     if (first && !preserveRunBounds) {
-      const firstCoordinates = first.candidate.sourceCoordinates ?? first.candidate.coordinates;
+      const firstCoordinates = first.candidate.sourceCoordinates;
       const exactAnchorConnection = this.coordinateLineConnection(sourceAnchor, firstCoordinates);
       const anchorResolution = this.resolveSectionAnchorConnection(sourceAnchor, section, first.candidate);
       const anchorPosition = anchorResolution.position;
@@ -3779,10 +3716,10 @@ export class TrackBuilderController {
     }
 
     if (!preserveRunBounds) resolvedTrace = resolvedTrace.flatMap((run, index) => {
-      const coordinates = run.candidate.sourceCoordinates ?? run.candidate.coordinates;
+      const coordinates = run.candidate.sourceCoordinates;
       const distance = (a: TrackBuilderLinePosition, b: TrackBuilderLinePosition): number => {
-        const aPoint = this.options.map.project(interpolateLine(coordinates, a) as [number, number]);
-        const bPoint = this.options.map.project(interpolateLine(coordinates, b) as [number, number]);
+        const aPoint = this.options.map.project(mapLngLat(interpolateLine(coordinates, a)));
+        const bPoint = this.options.map.project(mapLngLat(interpolateLine(coordinates, b)));
 
         return Math.hypot(aPoint.x - bPoint.x, aPoint.y - bPoint.y);
       };
@@ -3803,8 +3740,8 @@ export class TrackBuilderController {
 
       if (coordinateDistanceSquared(anchor, added.coordinates[0]) > coordinateDistanceSquared(anchor, added.coordinates[added.coordinates.length - 1])) added = reverseTrackBuilderSection(added);
       const coordinates = [...added.coordinates];
-      const startPoint = this.options.map.project(coordinates[0] as [number, number]);
-      const anchorPoint = this.options.map.project(anchor as [number, number]);
+      const startPoint = this.options.map.project(mapLngLat(coordinates[0]));
+      const anchorPoint = this.options.map.project(mapLngLat(anchor));
       const shouldSnap = Math.hypot(startPoint.x - anchorPoint.x, startPoint.y - anchorPoint.y) <= 14
         && DistanceCalculator.haversineDistanceMeters(coordinates[0][1], coordinates[0][0], anchor[1], anchor[0]) <= 5;
 
@@ -3836,7 +3773,7 @@ export class TrackBuilderController {
   }
 
   private findEndpointSnap(coordinate: TrackBuilderCoordinate, excludedSectionId: string): TrackBuilderCoordinate | undefined {
-    const point = this.options.map.project(coordinate as [number, number]);
+    const point = this.options.map.project(mapLngLat(coordinate));
     let best: { coordinate: TrackBuilderCoordinate; distance: number } | undefined;
 
     for (const section of getTrackBuilderHistory(this.key).draft.sections) {
@@ -3844,7 +3781,7 @@ export class TrackBuilderController {
       const endpoints = [section.coordinates[0], section.coordinates[section.coordinates.length - 1]];
 
       for (const candidate of endpoints) {
-        const projected = this.options.map.project(candidate as [number, number]);
+        const projected = this.options.map.project(mapLngLat(candidate));
         const distance = Math.hypot(point.x - projected.x, point.y - projected.y);
 
         if (distance <= 14 && DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], candidate[1], candidate[0]) <= 5 && (!best || distance < best.distance)) {
@@ -3890,8 +3827,8 @@ export class TrackBuilderController {
     const selected = this.selectedWaypoint();
 
     this.status.setText(selected
-      ? `Waypoint · ${selected.name ?? 'unnamed'}`
-      : `Waypoints · ${trackBuilderWaypoints(getTrackBuilderHistory(this.key).draft).length} placed`);
+      ? `Waypoint, ${selected.name ?? 'unnamed'}`
+      : `Waypoints, ${trackBuilderWaypoints(getTrackBuilderHistory(this.key).draft).length} placed`);
   }
 
   private createWaypointMarker(waypoint: TrackBuilderWaypoint): maplibregl.Marker {
@@ -3900,7 +3837,7 @@ export class TrackBuilderController {
     element.className = 'places-track-builder-waypoint-marker';
     element.classList.toggle('is-selected', this.selectedWaypointId === waypoint.id);
     element.classList.toggle('is-interactive', this.waypointing);
-    element.setText(resolveWaypointIcon(waypoint) ?? '📍');
+    element.setText(resolveWaypointIcon(waypoint) ?? resolveMarkerIcon());
     const label = waypoint.name ?? 'Unnamed waypoint';
 
     element.setAttribute('aria-label', label);
@@ -3922,7 +3859,7 @@ export class TrackBuilderController {
     }
 
     const marker = new this.options.Marker({ element, draggable: this.waypointing, anchor: 'center' })
-      .setLngLat(waypoint.coordinate as [number, number])
+      .setLngLat(mapLngLat(waypoint.coordinate))
       .addTo(this.options.map);
 
     let canceled = false;
@@ -3933,7 +3870,7 @@ export class TrackBuilderController {
 
       this.cancelActiveDrag = () => {
         canceled = true;
-        marker.setLngLat(waypoint.coordinate as [number, number]);
+        marker.setLngLat(mapLngLat(waypoint.coordinate));
         this.status.setText('Drag canceled');
       };
     });
@@ -3967,18 +3904,13 @@ export class TrackBuilderController {
           action,
           routingMode: section.layerId === 'track-builder-direct' ? 'direct' : 'mapped',
         },
-        geometry: { type: 'LineString', coordinates: section.coordinates as [number, number][] },
+        geometry: { type: 'LineString', coordinates: section.coordinates.map(mapLngLat) },
       })),
     });
   }
 
   private handleKeyDown(event: KeyboardEvent): void {
-    const target = event.target as HTMLElement | null;
-
-    if (this.mode === 'idle'
-      || target?.instanceOf(HTMLInputElement)
-      || target?.instanceOf(HTMLTextAreaElement)
-      || target?.instanceOf(HTMLSelectElement)) return;
+    if (this.mode === 'idle' || this.options.container.ownerDocument.activeElement?.matches('input, textarea, select')) return;
 
     if (event.key === 'Escape' && this.cancelActiveDrag) {
       event.preventDefault();
@@ -4037,7 +3969,7 @@ export class TrackBuilderController {
       segments: trackBuilderSegments(draft),
     });
 
-    await downloadOrCopy({ app: this.options.app, content: serializeTrackBuilderGpx(draft, name), filename, mimeType: 'application/gpx+xml', vaultFallbackFolder: PLACES_EXPORTS_FOLDER });
+    await downloadOrCopy({ app: this.options.app, content: serializeTrackBuilderGpx(draft, name), filename, mimeType: 'application/gpx+xml' });
   }
 
   private async createTrackNote(): Promise<void> {
@@ -4046,18 +3978,11 @@ export class TrackBuilderController {
 
     if (!host || draft.sections.length === 0) return;
     const name = this.options.config.name ?? this.importedName ?? this.options.config.id ?? 'Places track';
-    const segments = trackBuilderSegments(draft);
-    const firstCoordinate = segments[0]?.[0];
 
     await host.createNote({
       kind: 'track', name, sourcePath: this.options.source.path,
-      gpx: serializeTrackBuilderGpx(draft, name),
-      metrics: {
-        distanceKm: km(segments.reduce((total, segment) => total + DistanceCalculator.calculatePolylineDistanceKm(segment.map(coordinateFromPosition)), 0)),
-        startCoordinate: firstCoordinate ? coordinateFromPosition(firstCoordinate) : undefined,
-        totalPoints: segments.reduce((total, segment) => total + segment.length, 0),
-        name, featureCount: segments.length,
-      },
+      source: { format: 'gpx', content: serializeTrackBuilderGpx(draft, name) },
+      waypointCount: trackBuilderWaypoints(draft).length,
     });
   }
 
@@ -4078,7 +4003,7 @@ export class TrackBuilderController {
         // TrackBuilder edits and re-exports the recording, and prefers the original
         // Overlay Source over a geometry-only Overlay Cache. The latter omits
         // timestamps and would silently discard recording data.
-        tracks.push(await loader.loadTrackFromPath(trackSetting, this.options.source.path ?? '', { skipCache: true }));
+        tracks.push(await loader.loadTrackFromPath(trackSetting, this.options.source.path ?? '', { skipCache: true, preserveGpx: true }));
       }
 
       if (this.destroyed) return;
@@ -4099,7 +4024,7 @@ export class TrackBuilderController {
         throw new Error('The track has no segment with at least two points, and no waypoints.');
       }
 
-      replaceTrackBuilderContent(this.key, sections, loadedWaypoints);
+      replaceTrackBuilderContent(this.key, sections, loadedWaypoints, tracks.flatMap(track => track.metadata.gpx?.extensions ?? []));
       this.importedName = tracks.length === 1
         ? tracks[0].metadata.name ?? configuredTrackName(trackSettings[0])
         : undefined;

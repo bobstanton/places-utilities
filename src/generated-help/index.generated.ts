@@ -22,5 +22,5 @@ export function getPage(id: PageId) {
 }
 
 export function getAllPageIds(): PageId[] {
-  return Object.keys(pages) as PageId[];
+  return [classify_help.pageId, playback_help.pageId, trackbuilder_help.pageId];
 }

@@ -1,10 +1,12 @@
+import type { Coordinate } from 'places-shared/geo';
 import type * as maplibregl from 'maplibre-gl';
 import { setIcon, setTooltip, type App } from 'obsidian';
 import type { MapToolAttachment, MapToolPositionHandle, MapTrackLoader } from "places-shared/settings";
 import { indexTrackSegments, nearestProgress, playbackDistanceAtProgress, playbackLabel, playbackPositionAt, hasUsablePlaybackTimestamps, smoothCameraPosition, PlaybackProgressGeometry, type IndexedPoint, type PlaybackPosition, type SmoothedCameraPosition } from 'places-utilities/core';
 import { getPlaceId } from "places-shared/track";
-import { TRACK_PLAYBACK_POSITION_EVENT, TRACK_POINT_HOVER_EVENT, TRACK_POSITION_REQUEST_EVENT } from "places-shared/map";
-import { getErrorMessage, logger } from "places-shared/utils";
+import { TRACK_PLAYBACK_POSITION_EVENT, type TrackPointHost } from "places-shared/map";
+import { getErrorMessage, isRecord, logger } from "places-shared/utils";
+import { beginLoading } from 'places-shared/ui';
 
 export interface TrackPlaybackConfig {
   track?: string;
@@ -23,11 +25,9 @@ export interface TrackPlaybackConfig {
 }
 
 function mapping(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('tools.playback must be a mapping.');
-  }
+  if (!isRecord(value)) throw new Error('tools.playback must be a mapping.');
 
-  return value as Record<string, unknown>;
+  return value;
 }
 
 function durationSeconds(value: unknown): number {
@@ -105,7 +105,6 @@ export interface TrackPlaybackControllerOptions {
   sourcePath: string;
   trackLoader: MapTrackLoader;
   config: TrackPlaybackConfig;
-  // Whether this map surface permits a pitched camera (explicit pitch or terrain).
   allowPitch?: boolean;
   Marker?: new (options?: { draggable?: boolean; color?: string; element?: HTMLElement }) => {
     setLngLat(coordinate: [number, number]): unknown;
@@ -114,7 +113,8 @@ export interface TrackPlaybackControllerOptions {
     on(type: 'drag', handler: () => void): unknown;
     getLngLat(): { lng: number; lat: number };
   };
-  onTrackSelected?(handler: (selection: { place: { filePath?: string }; coordinate?: { latitude: number; longitude: number } }) => void): () => void;
+  trackPoints?: TrackPointHost;
+  channel?: string;
 }
 
 export class TrackPlaybackController implements MapToolAttachment {
@@ -153,19 +153,8 @@ export class TrackPlaybackController implements MapToolAttachment {
   private cameraPosition?: SmoothedCameraPosition;
   private displayedPosition?: SmoothedCameraPosition;
   private selectedPath?: string;
+  private loading?: { path: string; point?: Coordinate };
   private readonly accentColor: string;
-  private readonly onChartHover = (event: Event) => {
-    const detail = (event as CustomEvent<{ trackPath?: string; latitude?: number; longitude?: number }>).detail;
-
-    if (!detail || detail.trackPath !== this.selectedPath || detail.latitude === undefined || detail.longitude === undefined) return;
-    this.applyProgress(nearestProgress(this.points, detail.latitude, detail.longitude, this.totalDistanceMeters), false, true);
-  };
-  private readonly onPositionRequest = (event: Event) => {
-    const detail = (event as CustomEvent<{ latitude?: number; longitude?: number }>).detail;
-
-    if (!detail || detail.latitude === undefined || detail.longitude === undefined || this.points.length === 0) return;
-    this.applyProgress(nearestProgress(this.points, detail.latitude, detail.longitude, this.totalDistanceMeters), false, true);
-  };
   private readonly onUserCamera = () => {
     if (!this.movingCamera && this.following) {
       this.following = false;
@@ -181,14 +170,25 @@ export class TrackPlaybackController implements MapToolAttachment {
 
   async setup(): Promise<void> {
     this.renderControls();
-    this.removeTrackSelection = this.options.onTrackSelected?.(selection => {
-      if (selection.place.filePath) void this.loadTrack(selection.place.filePath, selection.coordinate);
-    });
-    this.options.container.ownerDocument.addEventListener(TRACK_POINT_HOVER_EVENT, this.onChartHover);
-    this.options.container.addEventListener(TRACK_POSITION_REQUEST_EVENT, this.onPositionRequest);
     this.options.map.on('dragstart', this.onUserCamera);
     this.options.map.on('zoomstart', this.onUserCamera);
     this.options.map.on('rotatestart', this.onUserCamera);
+
+    this.removeTrackSelection = this.options.trackPoints?.bindPlayback((path, point) => {
+      if (this.loading?.path === path) {
+        this.loading.point = point;
+
+        return;
+      }
+      if (path !== this.selectedPath || this.loading) {
+        void this.loadTrack(path, point);
+
+        return;
+      }
+      this.pause();
+      this.seek(point);
+    });
+    if (this.loading) return;
 
     if (!this.options.config.track) {
       const tracks = this.options.getSelectableTracks?.() ?? [];
@@ -207,22 +207,31 @@ export class TrackPlaybackController implements MapToolAttachment {
     await this.loadTrack(this.options.config.track);
   }
 
-  private async loadTrack(path: string, selectedCoordinate?: { latitude: number; longitude: number }): Promise<void> {
+  private seek(point: Coordinate): void {
+    this.applyProgress(nearestProgress(this.points, point.latitude, point.longitude, this.totalDistanceMeters), false, true, performance.now(), false);
+  }
+
+  private async loadTrack(path: string, selectedCoordinate?: Coordinate): Promise<void> {
     if (this.destroyed) return;
+    path = this.options.trackLoader.resolveTrackPath?.(path, this.options.sourcePath) ?? path;
+    const pending = this.loading = { path, point: selectedCoordinate };
     const generation = ++this.loadGeneration;
 
     this.loadController?.abort();
     const controller = this.loadController = new AbortController();
+    const loading = beginLoading(this.options.container);
+
+    controller.signal.addEventListener('abort', loading.remove, { once: true });
 
     try {
       this.pause();
       this.errorElement?.remove();
       this.errorElement = undefined;
-      this.valueLabel?.setText('Loading track...');
       const track = await this.options.trackLoader.loadTrackFromPath(path, this.options.sourcePath, { skipCache: true, signal: controller.signal });
 
       if (this.destroyed || generation !== this.loadGeneration) return;
       this.points = indexTrackSegments(track.segments?.length ? track.segments : [track.points]);
+      if (this.selectedPath !== path) this.endPlaybackPreview();
       this.selectedPath = path;
       this.totalDistanceMeters = this.points[this.points.length - 1]?.distanceMeters ?? 0;
       if (this.points.length < 2 || this.totalDistanceMeters <= 0) throw new Error('Playback track must contain at least two distinct points.');
@@ -230,19 +239,20 @@ export class TrackPlaybackController implements MapToolAttachment {
       this.completedGeometry = this.options.config.showProgress ? new PlaybackProgressGeometry(this.points) : undefined;
       this.progressRouteChanged = true;
       this.completedChunks = -1;
-      const initialProgress = selectedCoordinate
-        ? nearestProgress(this.points, selectedCoordinate.latitude, selectedCoordinate.longitude, this.totalDistanceMeters)
-        : 0;
-      const initialPosition = playbackPositionAt(this.points, this.totalDistanceMeters, initialProgress, this.options.config.lookAheadMeters, this.timestampAware)!;
-
       this.positionMarker?.remove();
       this.positionMarker = undefined;
       this.positionHandle = undefined;
 
-      if (this.options.config.showPosition) {
-        const iconHandle = this.options.config.draggable ? undefined : await this.resolvePlaceIconHandle(path);
+      const iconHandle = this.options.config.showPosition && !this.options.config.draggable
+        ? await this.resolvePlaceIconHandle(path) : undefined;
 
-        if (this.destroyed || generation !== this.loadGeneration) return;
+      if (this.destroyed || generation !== this.loadGeneration) return;
+      const initialProgress = pending.point
+        ? nearestProgress(this.points, pending.point.latitude, pending.point.longitude, this.totalDistanceMeters)
+        : 0;
+
+      if (this.options.config.showPosition) {
+        const initialPosition = playbackPositionAt(this.points, this.totalDistanceMeters, initialProgress, this.options.config.lookAheadMeters, this.timestampAware)!;
 
         if (iconHandle) {
           this.positionHandle = iconHandle;
@@ -263,10 +273,13 @@ export class TrackPlaybackController implements MapToolAttachment {
         }
       }
 
-      this.applyProgress(initialProgress, true, true);
+      this.loading = undefined;
+      this.options.trackPoints?.setPlaybackPath(this.positionMarker || this.positionHandle ? path : undefined);
+      this.applyProgress(initialProgress, !pending.point, true, performance.now(), !pending.point);
       if (this.options.config.autoplay) this.play();
     } catch (error) {
       if (this.destroyed || generation !== this.loadGeneration) return;
+      this.loading = undefined;
       const message = getErrorMessage(error);
 
       logger.scope('Playback').error('Track playback failed', error, {
@@ -276,6 +289,9 @@ export class TrackPlaybackController implements MapToolAttachment {
       this.valueLabel?.setText('Track unavailable');
       this.errorElement?.remove();
       this.errorElement = this.options.container.createDiv({ cls: 'places-track-playback-error', text: `Route playback: ${message}` });
+    } finally {
+      loading.remove();
+      controller.signal.removeEventListener('abort', loading.remove);
     }
   }
 
@@ -317,8 +333,18 @@ export class TrackPlaybackController implements MapToolAttachment {
     return true;
   }
 
+  private endPlaybackPreview(): void {
+    if (!this.selectedPath) return;
+    this.options.container.dispatchEvent(new CustomEvent(TRACK_PLAYBACK_POSITION_EVENT, {
+      detail: { sourcePath: this.options.sourcePath, channel: this.options.channel, trackPath: this.selectedPath, stopped: true },
+      bubbles: true,
+    }));
+  }
+
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
+    this.endPlaybackPreview();
     this.loadController?.abort();
     this.loadController = undefined;
     this.pause();
@@ -326,8 +352,6 @@ export class TrackPlaybackController implements MapToolAttachment {
     this.options.map.off('zoomstart', this.onUserCamera);
     this.options.map.off('rotatestart', this.onUserCamera);
     this.removeTrackSelection?.();
-    this.options.container.ownerDocument.removeEventListener(TRACK_POINT_HOVER_EVENT, this.onChartHover);
-    this.options.container.removeEventListener(TRACK_POSITION_REQUEST_EVENT, this.onPositionRequest);
     this.positionMarker?.remove();
     this.errorElement?.remove();
 
@@ -432,7 +456,7 @@ export class TrackPlaybackController implements MapToolAttachment {
     this.animationFrame = this.options.container.ownerDocument.defaultView?.requestAnimationFrame(nextTime => this.tick(nextTime)) ?? null;
   }
 
-  private applyProgress(progress: number, moveCamera: boolean, snapCamera = false, time = performance.now()): void {
+  private applyProgress(progress: number, moveCamera: boolean, snapCamera = false, time = performance.now(), notify = true): void {
     this.progress = Math.max(0, Math.min(1, progress));
     const position = playbackPositionAt(
       this.points,
@@ -446,8 +470,8 @@ export class TrackPlaybackController implements MapToolAttachment {
     if (this.slider) this.slider.value = String(this.progress);
     this.valueLabel?.setText(playbackLabel(this.points, this.progress, this.timestampAware));
 
-    if (this.selectedPath) this.options.container.dispatchEvent(new CustomEvent(TRACK_PLAYBACK_POSITION_EVENT, {
-      detail: { trackPath: this.selectedPath, progress: this.progress, latitude: position.latitude, longitude: position.longitude },
+    if (notify && this.selectedPath) this.options.container.dispatchEvent(new CustomEvent(TRACK_PLAYBACK_POSITION_EVENT, {
+      detail: { sourcePath: this.options.sourcePath, channel: this.options.channel, trackPath: this.selectedPath, progress: this.progress, latitude: position.latitude, longitude: position.longitude },
       bubbles: true,
     }));
 

@@ -1,5 +1,5 @@
+import type { TrackBuilderScreenPoint } from './TrackBuilderDirectEndpoints';
 import type { TrackBuilderCoordinate, TrackBuilderLinePosition, TrackBuilderSection } from 'places-utilities/core';
-import type { TrackBuilderSelectionPoint } from './TrackBuilderSelection';
 
 export interface TrackBuilderJunctionConnection {
   readonly a: TrackBuilderLinePosition;
@@ -11,7 +11,7 @@ export interface TrackBuilderJunctionConnection {
 export function closestCompatibleTrackBuilderJunction(
   a: TrackBuilderSection,
   b: TrackBuilderSection,
-  project: (coordinate: TrackBuilderCoordinate) => TrackBuilderSelectionPoint,
+  project: (coordinate: TrackBuilderCoordinate) => TrackBuilderScreenPoint,
   geographicDistance: (a: TrackBuilderCoordinate, b: TrackBuilderCoordinate) => number,
   maximumScreenDistancePixels = 10,
   maximumGeographicDistanceMeters = 12,
@@ -32,15 +32,15 @@ export function closestCompatibleTrackBuilderJunction(
 export function compatibleTrackBuilderJunctions(
   a: TrackBuilderSection,
   b: TrackBuilderSection,
-  project: (coordinate: TrackBuilderCoordinate) => TrackBuilderSelectionPoint,
+  project: (coordinate: TrackBuilderCoordinate) => TrackBuilderScreenPoint,
   geographicDistance: (a: TrackBuilderCoordinate, b: TrackBuilderCoordinate) => number,
   maximumScreenDistancePixels = 10,
   maximumGeographicDistanceMeters = 12,
   respectGradeSeparation = true,
 ): TrackBuilderJunctionConnection[] {
   if (respectGradeSeparation && !areTrackBuilderJunctionSectionsCompatible(a, b)) return [];
-  const aCoordinates = a.sourceCoordinates ?? a.coordinates;
-  const bCoordinates = b.sourceCoordinates ?? b.coordinates;
+  const aCoordinates = a.sourceCoordinates;
+  const bCoordinates = b.sourceCoordinates;
   const junctions: TrackBuilderJunctionConnection[] = [];
 
   for (let aIndex = 0; aIndex < aCoordinates.length; aIndex++) {

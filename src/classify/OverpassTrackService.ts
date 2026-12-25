@@ -1,6 +1,6 @@
 import { Coordinate, DistanceCalculator } from "places-shared/geo";
 import { logger as rootLogger } from "places-shared/utils";
-import { CANDIDATE_KIND_ICONS, CandidateKind, FeatureCandidate } from "./ClassifyTypes";
+import { CandidateKind, DiscoveredFeature } from "./ClassifyTypes";
 import { OverpassRateLimiter } from "./OverpassRateLimiter";
 import type { ApiUsageOrigin } from "places-shared/services";
 
@@ -26,15 +26,15 @@ interface OverpassResponse {
 }
 
 export class OverpassTrackService {
-  async queryTrackContext(coordinates: Coordinate[], radiusMeters: number, containmentPoints: Coordinate[], origin?: ApiUsageOrigin): Promise<{ corridor: FeatureCandidate[]; containing: FeatureCandidate[] }> {
+  async queryTrackContext(coordinates: Coordinate[], radiusMeters: number, containmentPoints: Coordinate[], origin?: ApiUsageOrigin): Promise<{ corridor: DiscoveredFeature[]; containing: DiscoveredFeature[] }> {
     if (coordinates.length < 2) return { corridor: [], containing: [] };
 
     const corridorLine = resampleForCorridor(coordinates);
     const query = buildTrackContextQuery(corridorLine, radiusMeters, containmentPoints);
     const data = await OverpassRateLimiter.request<OverpassResponse>(query, origin);
 
-    const corridor: FeatureCandidate[] = [];
-    const containing: FeatureCandidate[] = [];
+    const corridor: DiscoveredFeature[] = [];
+    const containing: DiscoveredFeature[] = [];
 
     for (const element of data.elements ?? []) {
       if (element.type === 'area') {
@@ -46,8 +46,7 @@ export class OverpassTrackService {
           id: `area/${element.id}`,
           name,
           kind,
-          icon: CANDIDATE_KIND_ICONS[kind],
-          latitude: containmentPoints[0]?.latitude ?? coordinates[0].latitude,
+                    latitude: containmentPoints[0]?.latitude ?? coordinates[0].latitude,
           longitude: containmentPoints[0]?.longitude ?? coordinates[0].longitude,
           distanceMeters: 0,
           containsTrack: true,
@@ -156,7 +155,7 @@ export function categorizeTags(tags: Record<string, string>): CandidateKind | un
   return undefined;
 }
 
-function corridorElementToCandidate(element: OverpassElement, corridor: Coordinate[]): FeatureCandidate | null {
+function corridorElementToCandidate(element: OverpassElement, corridor: Coordinate[]): DiscoveredFeature | null {
   const tags = element.tags ?? {};
   const name = tags.name;
   const kind = categorizeTags(tags);
@@ -174,8 +173,7 @@ function corridorElementToCandidate(element: OverpassElement, corridor: Coordina
     id: `${element.type}/${element.id}`,
     name,
     kind,
-    icon: CANDIDATE_KIND_ICONS[kind],
-    latitude: lat,
+        latitude: lat,
     longitude: lon,
     distanceMeters: Math.round(nearest.distanceMeters),
     containsTrack: false,
@@ -203,8 +201,8 @@ export function nearestCorridorPoint(point: Coordinate, corridor: Coordinate[]):
 }
 
 // Keep the best entry per name: containing areas win, then closest to the track.
-function dedupeByName(candidates: FeatureCandidate[]): FeatureCandidate[] {
-  const byName = new Map<string, FeatureCandidate>();
+function dedupeByName(candidates: DiscoveredFeature[]): DiscoveredFeature[] {
+  const byName = new Map<string, DiscoveredFeature>();
 
   for (const candidate of candidates) {
     const key = candidate.name.toLowerCase();

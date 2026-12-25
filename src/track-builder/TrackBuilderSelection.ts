@@ -1,7 +1,14 @@
+import { closestLinePosition, interpolateLine, positionOffset, projectSegment } from './TrackBuilderControllerSupport';
+import type { TrackBuilderScreenPoint } from './TrackBuilderDirectEndpoints';
 import type { TrackBuilderLinePosition, TrackBuilderSection } from 'places-utilities/core';
 
-export type TrackBuilderSelectionIntensity = 1 | 2 | 3 | 4 | 5;
-export type TrackBuilderSelectionPoint = readonly [number, number];
+const SELECTION_INTENSITIES = [1, 2, 3, 4, 5] as const;
+
+export type TrackBuilderSelectionIntensity = typeof SELECTION_INTENSITIES[number];
+
+export function trackBuilderSelectionIntensity(value: number): TrackBuilderSelectionIntensity {
+  return SELECTION_INTENSITIES[Math.min(4, Math.max(0, Math.round(value) - 1) || 0)];
+}
 
 export interface TrackBuilderSelectionProfile {
   readonly label: string;
@@ -12,7 +19,7 @@ export interface TrackBuilderSelectionProfile {
 export interface TrackBuilderContinuationCandidate<T> {
   readonly key: string;
   readonly value: T;
-  readonly points: readonly TrackBuilderSelectionPoint[];
+  readonly points: readonly TrackBuilderScreenPoint[];
 }
 
 export interface TrackBuilderContinuation<T> {
@@ -35,14 +42,14 @@ const PROFILES: Record<TrackBuilderSelectionIntensity, TrackBuilderSelectionProf
 };
 
 export function trackBuilderSelectionProfile(value: number): TrackBuilderSelectionProfile {
-  const intensity = Math.max(1, Math.min(5, Math.round(value))) as TrackBuilderSelectionIntensity;
+  const intensity = trackBuilderSelectionIntensity(value);
 
   return PROFILES[intensity];
 }
 
 // Return the complete committed bounds of a section, including a previously trimmed section.
 export function wholeTrackBuilderSectionRange(section: Pick<TrackBuilderSection, 'coordinates' | 'sourceCoordinates' | 'startPosition' | 'endPosition'>): TrackBuilderSelectionRange {
-  const sourceCoordinates = section.sourceCoordinates ?? section.coordinates;
+  const sourceCoordinates = section.sourceCoordinates;
 
   return {
     start: section.startPosition ?? { segmentIndex: 0, t: 0 },
@@ -50,48 +57,20 @@ export function wholeTrackBuilderSectionRange(section: Pick<TrackBuilderSection,
   };
 }
 
-function interpolatePoint(points: readonly TrackBuilderSelectionPoint[], position: TrackBuilderLinePosition): TrackBuilderSelectionPoint {
-  const index = Math.max(0, Math.min(points.length - 2, position.segmentIndex));
-  const a = points[index];
-  const b = points[index + 1];
-
-  return [a[0] + (b[0] - a[0]) * position.t, a[1] + (b[1] - a[1]) * position.t];
-}
-
-function positionOffset(position: TrackBuilderLinePosition): number {
-  return position.segmentIndex + position.t;
-}
-
 // Project a pointer onto a line while keeping the same route-order occurrence
 // when the line doubles back over itself. A clearly closer segment still wins.
-export function closestTrackBuilderLinePosition(anchor: TrackBuilderSelectionPoint, points: readonly TrackBuilderSelectionPoint[], reference?: TrackBuilderLinePosition, ambiguityPixels = 2): TrackBuilderLinePosition {
+export function closestTrackBuilderLinePosition(anchor: TrackBuilderScreenPoint, points: readonly TrackBuilderScreenPoint[], reference?: TrackBuilderLinePosition, ambiguityPixels = 2): TrackBuilderLinePosition {
   if (points.length < 2) return reference ?? { segmentIndex: 0, t: 0 };
 
-  const projection = (index: number) => {
-    const a = points[index];
-    const b = points[index + 1];
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const denominator = dx * dx + dy * dy;
-    const t = denominator === 0 ? 0 : Math.max(0, Math.min(1, ((anchor[0] - a[0]) * dx + (anchor[1] - a[1]) * dy) / denominator));
+  const nearest = closestLinePosition(anchor, points);
 
-    return {
-      position: { segmentIndex: index, t },
-      distance: Math.hypot(anchor[0] - (a[0] + t * dx), anchor[1] - (a[1] + t * dy)),
-    };
-  };
-
-  let nearestDistance = Number.POSITIVE_INFINITY;
-
-  for (let index = 0; index < points.length - 1; index++) {
-    nearestDistance = Math.min(nearestDistance, projection(index).distance);
-  }
-
+  if (!reference) return nearest.position;
+  const nearestDistance = nearest.distance;
   const referenceOffset = reference ? positionOffset(reference) : undefined;
   let best: { position: TrackBuilderLinePosition; distance: number; routeDistance: number } | undefined;
 
   for (let index = 0; index < points.length - 1; index++) {
-    const candidate = projection(index);
+    const candidate = projectSegment(anchor, points, index);
 
     if (candidate.distance > nearestDistance + ambiguityPixels) continue;
     const routeDistance = referenceOffset === undefined ? 0 : Math.abs(positionOffset(candidate.position) - referenceOffset);
@@ -109,7 +88,7 @@ export function closestTrackBuilderLinePosition(anchor: TrackBuilderSelectionPoi
 // Prefer the exact source vertex when a continuous edge projection is already
 // very close to it. Repeated selections land junctions on the same vertex; a
 // distant vertex never beats a substantially closer edge.
-export function prioritizeTrackBuilderVertexPosition(points: readonly TrackBuilderSelectionPoint[], position: TrackBuilderLinePosition, maximumDistancePixels = 4): TrackBuilderLinePosition {
+export function prioritizeTrackBuilderVertexPosition(points: readonly TrackBuilderScreenPoint[], position: TrackBuilderLinePosition, maximumDistancePixels = 4): TrackBuilderLinePosition {
   if (points.length < 2 || maximumDistancePixels <= 0) return position;
   const index = Math.max(0, Math.min(points.length - 2, position.segmentIndex));
   const a = points[index];
@@ -161,7 +140,7 @@ export function normalizeTrackBuilderSelectionRanges(ranges: readonly TrackBuild
   return merged;
 }
 
-function endpointPosition(points: readonly TrackBuilderSelectionPoint[], endpoint: 'start' | 'end'): TrackBuilderLinePosition {
+function endpointPosition(points: readonly TrackBuilderScreenPoint[], endpoint: 'start' | 'end'): TrackBuilderLinePosition {
   return endpoint === 'start'
     ? { segmentIndex: 0, t: 0 }
     : { segmentIndex: points.length - 2, t: 1 };
@@ -169,7 +148,7 @@ function endpointPosition(points: readonly TrackBuilderSelectionPoint[], endpoin
 
 // Move a screen-space distance along a projected line. Negative distances move
 // toward the start and positive distances move toward the end.
-export function linePositionAtScreenDistance(points: readonly TrackBuilderSelectionPoint[], start: TrackBuilderLinePosition, distancePixels: number): TrackBuilderLinePosition {
+export function linePositionAtScreenDistance(points: readonly TrackBuilderScreenPoint[], start: TrackBuilderLinePosition, distancePixels: number): TrackBuilderLinePosition {
   if (points.length < 2 || Math.abs(distancePixels) < 1e-9) return start;
   const direction = distancePixels < 0 ? -1 : 1;
   let remaining = Math.abs(distancePixels);
@@ -201,44 +180,19 @@ export function linePositionAtScreenDistance(points: readonly TrackBuilderSelect
   return position;
 }
 
-export function localSelectionRange(
-  points: readonly TrackBuilderSelectionPoint[],
-  center: TrackBuilderLinePosition,
-  halfLengthPixels: number,
-): { readonly start: TrackBuilderLinePosition; readonly end: TrackBuilderLinePosition } {
+export function localSelectionRange(points: readonly TrackBuilderScreenPoint[], center: TrackBuilderLinePosition, halfLengthPixels: number): Readonly<TrackBuilderSelectionRange> {
   return {
     start: linePositionAtScreenDistance(points, center, -halfLengthPixels),
     end: linePositionAtScreenDistance(points, center, halfLengthPixels),
   };
 }
 
-function closestLinePosition(anchor: TrackBuilderSelectionPoint, points: readonly TrackBuilderSelectionPoint[]): {
-  readonly position: TrackBuilderLinePosition;
-  readonly distance: number;
-} {
-  let best = { position: { segmentIndex: 0, t: 0 }, distance: Number.POSITIVE_INFINITY };
-
-  for (let index = 1; index < points.length; index++) {
-    const a = points[index - 1];
-    const b = points[index];
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const denominator = dx * dx + dy * dy;
-    const t = denominator === 0 ? 0 : Math.max(0, Math.min(1, ((anchor[0] - a[0]) * dx + (anchor[1] - a[1]) * dy) / denominator));
-    const distance = Math.hypot(anchor[0] - (a[0] + t * dx), anchor[1] - (a[1] + t * dy));
-
-    if (distance < best.distance) best = { position: { segmentIndex: index - 1, t }, distance };
-  }
-
-  return best;
-}
-
 // Pick one continuation at a junction. Alignment dominates the score: a
 // straight continuation wins over nearby branches; paths that immediately
 // reverse direction are rejected.
 export function bestTrackBuilderContinuation<T>(
-  anchor: TrackBuilderSelectionPoint,
-  inwardReference: TrackBuilderSelectionPoint,
+  anchor: TrackBuilderScreenPoint,
+  inwardReference: TrackBuilderScreenPoint,
   candidates: readonly TrackBuilderContinuationCandidate<T>[],
   maximumJunctionDistancePixels = 8,
 ): TrackBuilderContinuation<T> | undefined {
@@ -265,8 +219,8 @@ export function bestTrackBuilderContinuation<T>(
 
       if (Math.abs(positionOffset(outer) - positionOffset(closest.position)) < 1e-6) continue;
       const sample = linePositionAtScreenDistance(candidate.points, closest.position, endpoint === 'start' ? -16 : 16);
-      const samplePoint = interpolatePoint(candidate.points, sample);
-      const connectionPoint = interpolatePoint(candidate.points, closest.position);
+      const samplePoint = interpolateLine(candidate.points, sample);
+      const connectionPoint = interpolateLine(candidate.points, closest.position);
       const dx = samplePoint[0] - connectionPoint[0];
       const dy = samplePoint[1] - connectionPoint[1];
       const length = Math.hypot(dx, dy);

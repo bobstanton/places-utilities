@@ -15,7 +15,7 @@ export const meta = {
 };
 
 export const dynamicKeys: string[] = [];
-export const linkedPages: string[] = ["Morning Run","Evening Run","Morning Run - Monday"];
+export const linkedPages: string[] = ["Morning Run - Monday","Steamtown Evening Run"];
 
 /**
  * Render the "Places Track Builder Help" help page
@@ -30,28 +30,22 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   para.appendText(" to a ");
   para.createEl('code', { cls: 'places-utilities-help-code', text: "places" });
   para.appendText(" map to edit or create tracks.");
-  container.createEl('h2', { cls: 'places-utilities-help-heading places-utilities-help-h2', text: "Basic Usage" });
+  container.createEl('h2', { cls: 'places-utilities-help-heading places-utilities-help-h2', text: "Basic usage" });
   const codeBlock = container.createEl('pre', { cls: 'HyperMD-codeblock HyperMD-codeblock-bg display-only' });
   codeBlock.createSpan({ cls: 'places-utilities-help-fence cm-formatting', text: "```places\n" });
   const code = codeBlock.createEl('code');
-  code.createSpan({ cls: "token keyword", text: "mapProvider" });
-  code.createSpan({ cls: "token punctuation", text: ":" });
-  code.appendText(" ");
-  const token = code.createSpan({ cls: "token string" });
-  token.appendText("openfreemap");
-  code.appendText("\n");
   code.createSpan({ cls: "token keyword", text: "query" });
   code.createSpan({ cls: "token punctuation", text: ":" });
   code.appendText(" ");
-  const token1 = code.createSpan({ cls: "token string" });
-  token1.createSpan({ cls: "token keyword", text: "SELECT" });
-  token1.appendText(" * ");
-  token1.createSpan({ cls: "token keyword", text: "FROM" });
-  token1.appendText(" places ");
-  token1.createSpan({ cls: "token keyword", text: "WHERE" });
-  token1.appendText(" path ");
-  token1.createSpan({ cls: "token keyword", text: "IN" });
-  token1.appendText(" ({this.outgoingLinks})");
+  const token = code.createSpan({ cls: "token string" });
+  token.createSpan({ cls: "token keyword", text: "SELECT" });
+  token.appendText(" * ");
+  token.createSpan({ cls: "token keyword", text: "FROM" });
+  token.appendText(" places ");
+  token.createSpan({ cls: "token keyword", text: "WHERE" });
+  token.appendText(" path ");
+  token.createSpan({ cls: "token keyword", text: "IN" });
+  token.appendText(" ({this.outgoingLinks})");
   code.appendText("\n");
   code.createSpan({ cls: "token keyword", text: "tools" });
   code.createSpan({ cls: "token punctuation", text: ":" });
@@ -64,7 +58,7 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   code.appendText("\n      ");
   code.createSpan({ cls: "token punctuation", text: "-" });
   code.appendText(" ");
-  code.createSpan({ cls: "token string", text: "\"[[Morning Run]]\"" });
+  code.createSpan({ cls: "token string", text: "\"[[Morning Run - Monday]]\"" });
   code.appendText("\n      ");
   code.createSpan({ cls: "token punctuation", text: "-" });
   code.appendText(" ");
@@ -72,13 +66,13 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   code.appendText("\n      ");
   code.createSpan({ cls: "token punctuation", text: "-" });
   code.appendText(" ");
-  code.createSpan({ cls: "token string", text: "\"[[Evening Run]]\"" });
+  code.createSpan({ cls: "token string", text: "\"[[Steamtown Evening Run]]\"" });
   code.appendText("\n    ");
   code.createSpan({ cls: "token keyword", text: "name" });
   code.createSpan({ cls: "token punctuation", text: ":" });
   code.appendText(" ");
-  const token2 = code.createSpan({ cls: "token string" });
-  token2.appendText("Weekend route");
+  const token1 = code.createSpan({ cls: "token string" });
+  token1.appendText("Weekend route");
   codeBlock.createSpan({ cls: 'places-utilities-help-fence cm-formatting', text: "\n```" });
   const para1 = container.createEl('p', { cls: 'places-utilities-help-paragraph' });
   para1.createEl('code', { cls: 'places-utilities-help-code', text: "tracks" });
@@ -96,7 +90,9 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   row1.createEl('td', { text: "tracks" });
   row1.createEl('td', { text: "Ordered list of track notes or files" });
   const td = row1.createEl('td');
-  td.createEl('code', { cls: 'places-utilities-help-code', text: "- [[Morning Run - Monday]]" });
+  td.createEl('code', { cls: 'places-utilities-help-code', text: "tracks:" });
+  td.createEl('br');
+  td.createEl('code', { cls: 'places-utilities-help-code', text: "  - \"[[Morning Run - Monday]]\"" });
   const row2 = tbody.createEl('tr');
   row2.createEl('td', { text: "id" });
   row2.createEl('td', { text: "Session identity for the draft" });
@@ -113,7 +109,6 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   row5.createEl('td', { text: "respectGradeSeparation" });
   row5.createEl('td', { text: "Keep bridges, tunnels, layers, and levels separate" });
   const td1 = row5.createEl('td');
-  td1.appendText("true, ");
   td1.createEl('strong', { cls: 'places-utilities-help-bold', text: "false" });
   const row6 = tbody.createEl('tr');
   row6.createEl('td', { text: "selectableLayers" });

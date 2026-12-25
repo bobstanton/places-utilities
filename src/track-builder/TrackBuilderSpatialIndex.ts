@@ -1,5 +1,7 @@
+import { closestLinePosition, interpolateLine } from './TrackBuilderControllerSupport';
+import type { TrackBuilderScreenPoint } from './TrackBuilderDirectEndpoints';
 import type { TrackBuilderLinePosition } from 'places-utilities/core';
-import { prioritizeTrackBuilderVertexPosition, type TrackBuilderSelectionPoint } from './TrackBuilderSelection';
+import { prioritizeTrackBuilderVertexPosition } from './TrackBuilderSelection';
 
 export interface TrackBuilderCandidateBounds {
   readonly minX: number;
@@ -10,7 +12,7 @@ export interface TrackBuilderCandidateBounds {
 
 export interface TrackBuilderProjectedCandidate<TCandidate> {
   readonly candidate: TCandidate;
-  readonly points: readonly TrackBuilderSelectionPoint[];
+  readonly points: readonly TrackBuilderScreenPoint[];
   readonly bounds: TrackBuilderCandidateBounds;
 }
 
@@ -25,7 +27,7 @@ export interface TrackBuilderProjectedMatch {
   readonly distance: number;
 }
 
-export function trackBuilderCandidateBounds(points: readonly TrackBuilderSelectionPoint[]): TrackBuilderCandidateBounds {
+export function trackBuilderCandidateBounds(points: readonly TrackBuilderScreenPoint[]): TrackBuilderCandidateBounds {
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
@@ -76,29 +78,16 @@ export function createTrackBuilderCandidateIndex<TCandidate>(
   return { candidates, cellSize, cells };
 }
 
-export function trackBuilderCandidatesAt<TCandidate>(index: TrackBuilderCandidateIndex<TCandidate>, point: TrackBuilderSelectionPoint): readonly TrackBuilderProjectedCandidate<TCandidate>[] {
+export function trackBuilderCandidatesAt<TCandidate>(index: TrackBuilderCandidateIndex<TCandidate>, point: TrackBuilderScreenPoint): readonly TrackBuilderProjectedCandidate<TCandidate>[] {
   return index.cells.get(`${Math.floor(point[0] / index.cellSize)}:${Math.floor(point[1] / index.cellSize)}`) ?? [];
 }
 
-export function closestTrackBuilderProjectedPosition(point: TrackBuilderSelectionPoint, coordinates: readonly TrackBuilderSelectionPoint[], vertexPriorityPixels = 4): TrackBuilderProjectedMatch {
-  let best = { position: { segmentIndex: 0, t: 0 }, distance: Number.POSITIVE_INFINITY };
-
-  for (let index = 1; index < coordinates.length; index++) {
-    const a = coordinates[index - 1];
-    const b = coordinates[index];
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const denominator = dx * dx + dy * dy;
-    const t = denominator === 0 ? 0 : Math.max(0, Math.min(1, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / denominator));
-    const distance = Math.hypot(point[0] - (a[0] + t * dx), point[1] - (a[1] + t * dy));
-
-    if (distance < best.distance) best = { position: { segmentIndex: index - 1, t }, distance };
-  }
-
+export function closestTrackBuilderProjectedPosition(point: TrackBuilderScreenPoint, coordinates: readonly TrackBuilderScreenPoint[], vertexPriorityPixels = 4): TrackBuilderProjectedMatch {
+  const best = closestLinePosition(point, coordinates);
   const position = prioritizeTrackBuilderVertexPosition(coordinates, best.position, vertexPriorityPixels);
 
   if (position.segmentIndex === best.position.segmentIndex && position.t === best.position.t) return best;
-  const snapped = interpolatePoint(coordinates, position);
+  const snapped = interpolateLine(coordinates, position);
 
   return { position, distance: Math.hypot(point[0] - snapped[0], point[1] - snapped[1]) };
 }
@@ -112,12 +101,4 @@ function combinedBounds<TCandidate>(candidates: readonly TrackBuilderProjectedCa
     maxX: Math.max(...candidates.map(candidate => candidate.bounds.maxX)),
     maxY: Math.max(...candidates.map(candidate => candidate.bounds.maxY)),
   };
-}
-
-function interpolatePoint(points: readonly TrackBuilderSelectionPoint[], position: TrackBuilderLinePosition): TrackBuilderSelectionPoint {
-  const index = Math.max(0, Math.min(points.length - 2, position.segmentIndex));
-  const a = points[index];
-  const b = points[index + 1];
-
-  return [a[0] + (b[0] - a[0]) * position.t, a[1] + (b[1] - a[1]) * position.t];
 }
