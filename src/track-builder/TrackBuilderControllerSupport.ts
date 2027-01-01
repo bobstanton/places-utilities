@@ -1,5 +1,39 @@
+import { DistanceCalculator } from "places-shared/geo";
 import type { TrackBuilderScreenPoint } from './TrackBuilderDirectEndpoints';
 import type { TrackBuilderCoordinate, TrackBuilderLinePosition, TrackBuilderSection } from 'places-utilities/core';
+
+export function geographicDistanceMeters(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): number {
+  return DistanceCalculator.haversineDistanceMeters(a[1], a[0], b[1], b[0]);
+}
+
+interface SectionContact {
+  readonly section: TrackBuilderSection;
+  readonly coordinate: TrackBuilderCoordinate;
+}
+
+export function insertBetweenSections(
+  sections: readonly TrackBuilderSection[],
+  additions: readonly TrackBuilderSection[],
+  start?: SectionContact,
+  end?: SectionContact,
+) {
+  if (!start || !end) return undefined;
+  const left = sections.findIndex(section => section.id === start.section.id);
+  const right = sections.findIndex(section => section.id === end.section.id);
+
+  if (left < 0 || right !== left + 1) return undefined;
+  const coordinates = sections[left].coordinates;
+  const joinsLeft = geographicDistanceMeters(start.coordinate, coordinates[coordinates.length - 1]) <= 1;
+  const joinsRight = geographicDistanceMeters(end.coordinate, sections[right].coordinates[0]) <= 1;
+
+  if (!joinsLeft || !joinsRight) return undefined;
+  const next = [...sections];
+
+  next[right] = { ...sections[right], breakBefore: false };
+  next.splice(right, 0, ...additions.map(section => ({ ...section, breakBefore: false })));
+
+  return { sections: next, leftId: sections[left].id, rightId: sections[right].id };
+}
 
 export function sectionLogData(section: TrackBuilderSection): Record<string, unknown> {
   return {

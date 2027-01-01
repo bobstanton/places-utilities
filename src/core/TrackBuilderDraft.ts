@@ -1,6 +1,6 @@
 import type { MapSourceContext } from 'places-shared/settings';
 import { sharedRegistryMap } from 'places-shared/utils';
-import type { GpxExtensions, GpxWaypointXml, TrackData } from 'places-shared/geo';
+import { DistanceCalculator, type GpxExtensions, type GpxWaypointXml, type TrackData } from 'places-shared/geo';
 
 export type TrackBuilderCoordinate = readonly [longitude: number, latitude: number];
 export interface TrackBuilderLinePosition { readonly segmentIndex: number; readonly t: number; }
@@ -498,14 +498,7 @@ function shouldReverseCoordinates(coordinates: readonly TrackBuilderCoordinate[]
 }
 
 function distanceMeters(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): number {
-  const radians = Math.PI / 180;
-  const dLat = (b[1] - a[1]) * radians;
-  const dLon = (b[0] - a[0]) * radians;
-  const lat1 = a[1] * radians;
-  const lat2 = b[1] * radians;
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
-
-  return 6371000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  return DistanceCalculator.haversineDistanceMeters(a[1], a[0], b[1], b[0]);
 }
 
 function escapeXml(value: string): string {

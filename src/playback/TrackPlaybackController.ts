@@ -5,7 +5,7 @@ import type { MapToolAttachment, MapToolPositionHandle, MapTrackLoader } from "p
 import { indexTrackSegments, nearestProgress, playbackDistanceAtProgress, playbackLabel, playbackPositionAt, hasUsablePlaybackTimestamps, smoothCameraPosition, PlaybackProgressGeometry, type IndexedPoint, type PlaybackPosition, type SmoothedCameraPosition } from 'places-utilities/core';
 import { getPlaceId } from "places-shared/track";
 import { TRACK_PLAYBACK_POSITION_EVENT, type TrackPointHost } from "places-shared/map";
-import { getErrorMessage, isRecord, logger } from "places-shared/utils";
+import { createRetryButton, getErrorMessage, isRecord, logger } from "places-shared/utils";
 import { beginLoading } from 'places-shared/ui';
 
 export interface TrackPlaybackConfig {
@@ -289,6 +289,9 @@ export class TrackPlaybackController implements MapToolAttachment {
       this.valueLabel?.setText('Track unavailable');
       this.errorElement?.remove();
       this.errorElement = this.options.container.createDiv({ cls: 'places-track-playback-error', text: `Route playback: ${message}` });
+      createRetryButton(this.errorElement, () => {
+        if (!this.destroyed && generation === this.loadGeneration) return this.loadTrack(path, selectedCoordinate);
+      });
     } finally {
       loading.remove();
       controller.signal.removeEventListener('abort', loading.remove);

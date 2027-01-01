@@ -1,6 +1,5 @@
-import { comparePositions, coordinatesEqual, positionOffset, positionsEqual, sliceLine } from './TrackBuilderControllerSupport';
+import { geographicDistanceMeters, comparePositions, coordinatesEqual, positionOffset, positionsEqual, sliceLine } from './TrackBuilderControllerSupport';
 import type { TrackFeatureTraceRun } from './TrackBuilderTrace';
-import { DistanceCalculator } from "places-shared/geo";
 import { trackBuilderMetadataAtPosition, type TrackBuilderCoordinate, type TrackBuilderLinePosition, type TrackBuilderPointMetadata, type TrackBuilderSection } from 'places-utilities/core';
 
 export interface TrackBuilderMapSnapPoint {
@@ -257,10 +256,6 @@ function applyReplacementMetadata(mapped: TrackBuilderSection[], sourceSection: 
     if (sectionIndex === mapped.length - 1 && pointMetadata.length > 0) pointMetadata[pointMetadata.length - 1] = endMetadata;
     mapped[sectionIndex] = { ...section, pointMetadata };
   }
-}
-
-function geographicDistanceMeters(a: TrackBuilderCoordinate, b: TrackBuilderCoordinate): number {
-  return DistanceCalculator.haversineDistanceMeters(a[1], a[0], b[1], b[0]);
 }
 
 // Replace disjoint ranges from one source section. Ranges are applied from the

@@ -1,3 +1,4 @@
+import { TRACK_FILE_EXTENSION_PATTERN } from 'places-shared/track';
 import { readOverlayFields } from 'places-shared/services';
 import { normalizePath, Notice, setIcon, type App } from 'obsidian';
 import type * as GeoJSON from 'geojson';
@@ -5,7 +6,7 @@ import { addTrackBuilderWaypoint, appendTrackBuilderSection, appendTrackBuilderS
 import { resolveMarkerIcon, ensureTrackDirectionArrowImage, resolveWaypointIcon } from "places-shared/map";
 import type { MapSourceContext, MapTrackLoader, TrackBuilderConfig } from "places-shared/settings";
 import type { TrackData } from "places-shared/geo";
-import { getErrorMessage, hashString36, logger, sharedRegistryMap, Utilities } from "places-shared/utils";
+import { createRetryButton, getErrorMessage, hashString36, logger, sharedRegistryMap, Utilities } from "places-shared/utils";
 import { downloadOrCopy } from "places-shared/obsidian/utils";
 import type { PlaceNoteHost } from "places-shared/map";
 import { DistanceCalculator } from "places-shared/geo";
@@ -17,7 +18,7 @@ import { bestTrackBuilderContinuation, closestTrackBuilderLinePosition, localSel
 import { closestTrackBuilderProjectedPosition, createTrackBuilderCandidateIndex, trackBuilderCandidateBounds, trackBuilderCandidatesAt, type TrackBuilderCandidateIndex, type TrackBuilderCandidateBounds, type TrackBuilderProjectedCandidate } from './TrackBuilderSpatialIndex';
 import { TrackBuilderWaypointModal } from './TrackBuilderWaypointModal';
 import { chooseTrackEndpointContinuation, clipEndpointOverlapSamples, connectedTracePrefix, expandRepeatedFeatureBacktracks, resolveCenterBasedTraceRun, shouldBridgeNearbyTrackEndpoint, shouldKeepPreferredTrackCandidate, shouldTrimEndpointToCurrentSource, TRACK_BRIDGE_MAX_DISTANCE_METERS, type TrackOverlapSample } from './TrackBuilderTrace';
-import { positionOffset, offsetPosition, clampPositionToSection, projectedPositionOffset, comparePositions, coordinateDistanceSquared, interpolateLine, positionsEqual, sectionLogData, sectionLogSummary, sliceLine } from './TrackBuilderControllerSupport';
+import { insertBetweenSections, geographicDistanceMeters, positionOffset, offsetPosition, clampPositionToSection, projectedPositionOffset, comparePositions, coordinateDistanceSquared, interpolateLine, positionsEqual, sectionLogData, sectionLogSummary, sliceLine } from './TrackBuilderControllerSupport';
 
 // Between the open picker and the map's top edge.
 const LAYER_PICKER_EDGE_GAP = 12;
@@ -759,7 +760,7 @@ export class TrackBuilderController {
     const isGeometricLeaf = (coordinate: TrackBuilderCoordinate): boolean => {
       const origin = this.options.map.project(mapLngLat(coordinate));
       const rays: TrackBuilderScreenPoint[] = endpointRays.flatMap(candidate => {
-        if (DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], candidate.coordinate[1], candidate.coordinate[0]) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS) return [];
+        if (geographicDistanceMeters(coordinate, candidate.coordinate) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS) return [];
         const neighbor = this.options.map.project(mapLngLat(candidate.neighbor));
 
         return [[neighbor.x - origin.x, neighbor.y - origin.y] as TrackBuilderScreenPoint];
@@ -778,13 +779,10 @@ export class TrackBuilderController {
       const next = sections[index + 1];
       const startIsOpen = !previous
         || Boolean(section.breakBefore)
-        || DistanceCalculator.haversineDistanceMeters(
-          previous.coordinates[previous.coordinates.length - 1][1], previous.coordinates[previous.coordinates.length - 1][0],
-          start[1], start[0],
-        ) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS;
+        || geographicDistanceMeters(previous.coordinates[previous.coordinates.length - 1], start) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS;
       const endIsOpen = !next
         || Boolean(next.breakBefore)
-        || DistanceCalculator.haversineDistanceMeters(end[1], end[0], next.coordinates[0][1], next.coordinates[0][0]) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS;
+        || geographicDistanceMeters(end, next.coordinates[0]) > DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS;
 
       if (startIsOpen || isGeometricLeaf(start)) anchors.push({ id: `${section.id}:start`, sectionId: section.id, endpoint: 'start', coordinate: start });
       if (endIsOpen || isGeometricLeaf(end)) anchors.push({ id: `${section.id}:end`, sectionId: section.id, endpoint: 'end', coordinate: end });
@@ -799,7 +797,7 @@ export class TrackBuilderController {
         if (!isTrackBuilderTurnaround(projected[coordinateIndex - 1], projected[coordinateIndex], projected[coordinateIndex + 1])) continue;
         const coordinate = section.coordinates[coordinateIndex];
 
-        if (anchors.some(anchor => DistanceCalculator.haversineDistanceMeters(anchor.coordinate[1], anchor.coordinate[0], coordinate[1], coordinate[0]) <= DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS)) continue;
+        if (anchors.some(anchor => geographicDistanceMeters(anchor.coordinate, coordinate) <= DIRECT_ENDPOINT_JOIN_TOLERANCE_METERS)) continue;
         anchors.push({ id: `${section.id}:turnaround:${coordinateIndex}`, coordinate });
       }
     }
@@ -836,7 +834,7 @@ export class TrackBuilderController {
   private commitDirectLine(coordinate: TrackBuilderCoordinate, destination?: DirectEndpointAnchor): void {
     const anchor = this.directAnchor;
 
-    if (!anchor || DistanceCalculator.haversineDistanceMeters(anchor.coordinate[1], anchor.coordinate[0], coordinate[1], coordinate[0]) < 0.05) return;
+    if (!anchor || geographicDistanceMeters(anchor.coordinate, coordinate) < 0.05) return;
     const anchorReference: TrackBuilderSectionEndpoint | undefined = 'id' in anchor && anchor.sectionId && anchor.endpoint
       ? { sectionId: anchor.sectionId, endpoint: anchor.endpoint }
       : undefined;
@@ -894,10 +892,7 @@ export class TrackBuilderController {
 
       const coordinate: TrackBuilderCoordinate = destination?.coordinate ?? [event.lngLat.lng, event.lngLat.lat];
 
-      if (DistanceCalculator.haversineDistanceMeters(
-        this.directAnchor.coordinate[1], this.directAnchor.coordinate[0],
-        coordinate[1], coordinate[0],
-      ) < 0.05) {
+      if (geographicDistanceMeters(this.directAnchor.coordinate, coordinate) < 0.05) {
         this.setSourceData(DIRECT_PREVIEW_SOURCE, []);
 
         return;
@@ -1237,7 +1232,7 @@ export class TrackBuilderController {
       const leftEnd = lastCoordinate(sections[index]);
       const rightStart = sections[index + 1].coordinates[0];
 
-      if (DistanceCalculator.haversineDistanceMeters(leftEnd[1], leftEnd[0], rightStart[1], rightStart[0]) > CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) anchors.push(leftEnd, rightStart);
+      if (geographicDistanceMeters(leftEnd, rightStart) > CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) anchors.push(leftEnd, rightStart);
     }
 
     return anchors;
@@ -1402,7 +1397,7 @@ export class TrackBuilderController {
       const lastCoordinates = additions[additions.length - 1].section.coordinates;
       const lastEnd = lastCoordinates[lastCoordinates.length - 1];
 
-      if (DistanceCalculator.haversineDistanceMeters(previousEnd[1], previousEnd[0], lastEnd[1], lastEnd[0]) < DistanceCalculator.haversineDistanceMeters(previousEnd[1], previousEnd[0], firstStart[1], firstStart[0])) {
+      if (geographicDistanceMeters(previousEnd, lastEnd) < geographicDistanceMeters(previousEnd, firstStart)) {
         additions = additions.reverse().map(added => ({
           section: reverseTrackBuilderSection(added.section),
           startContact: added.endContact,
@@ -1413,29 +1408,14 @@ export class TrackBuilderController {
 
     const first = additions[0];
     const last = additions[additions.length - 1];
-    const startIndex = first.startContact ? existing.findIndex(section => section.id === first.startContact!.section.id) : -1;
-    const endIndex = last.endContact ? existing.findIndex(section => section.id === last.endContact!.section.id) : -1;
-    const startsAtLeftEnd = startIndex >= 0 && DistanceCalculator.haversineDistanceMeters(
-      first.startContact!.coordinate[1], first.startContact!.coordinate[0],
-      existing[startIndex].coordinates[existing[startIndex].coordinates.length - 1][1], existing[startIndex].coordinates[existing[startIndex].coordinates.length - 1][0],
-    ) <= 1;
-    const endsAtRightStart = endIndex >= 0 && DistanceCalculator.haversineDistanceMeters(
-      last.endContact!.coordinate[1], last.endContact!.coordinate[0],
-      existing[endIndex].coordinates[0][1], existing[endIndex].coordinates[0][0],
-    ) <= 1;
     const committed = additions.map((added, index) => ({ ...added.section, breakBefore: index === 0 ? added.section.breakBefore : false }));
 
-    if (startsAtLeftEnd && endsAtRightStart && endIndex === startIndex + 1) {
-      const next = [...existing];
+    const insertion = insertBetweenSections(existing, committed, first.startContact, last.endContact);
 
-      next.splice(endIndex, 0, ...committed.map(section => ({ ...section, breakBefore: false })));
-      next[endIndex + committed.length] = { ...next[endIndex + committed.length], breakBefore: false };
-      replaceTrackBuilderSections(this.key, next);
+    if (insertion) {
+      replaceTrackBuilderSections(this.key, insertion.sections);
     } else {
-      if (previousEnd && DistanceCalculator.haversineDistanceMeters(
-        previousEnd[1], previousEnd[0],
-        committed[0].coordinates[0][1], committed[0].coordinates[0][0],
-      ) > CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) {
+      if (previousEnd && geographicDistanceMeters(previousEnd, committed[0].coordinates[0]) > CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) {
         this.startNewPiece(committed, 'selection');
 
         return;
@@ -2087,7 +2067,7 @@ export class TrackBuilderController {
 
             return [point.x, point.y];
           },
-          (a, b) => DistanceCalculator.haversineDistanceMeters(a[1], a[0], b[1], b[0]),
+          geographicDistanceMeters,
           JUNCTION_MAX_SCREEN_DISTANCE_PIXELS,
           JUNCTION_MAX_GEOGRAPHIC_DISTANCE_METERS,
           this.options.config.respectGradeSeparation,
@@ -2249,7 +2229,7 @@ export class TrackBuilderController {
   private coordinatePathDistance(points: readonly TrackBuilderCoordinate[]): number {
     let distance = 0;
 
-    for (let index = 1; index < points.length; index++) distance += DistanceCalculator.haversineDistanceMeters(points[index - 1][1], points[index - 1][0], points[index][1], points[index][0]);
+    for (let index = 1; index < points.length; index++) distance += geographicDistanceMeters(points[index - 1], points[index]);
 
     return distance;
   }
@@ -2557,7 +2537,7 @@ export class TrackBuilderController {
     const rightJunction = interpolateLine(right.sourceCoordinates, connection.b);
     const leftEnd = left.coordinates[left.coordinates.length - 1];
     const rightStart = right.coordinates[0];
-    const nearExistingEnds = DistanceCalculator.haversineDistanceMeters(leftEnd[1], leftEnd[0], leftJunction[1], leftJunction[0]) <= 20 && DistanceCalculator.haversineDistanceMeters(rightStart[1], rightStart[0], rightJunction[1], rightJunction[0]) <= 20;
+    const nearExistingEnds = geographicDistanceMeters(leftEnd, leftJunction) <= 20 && geographicDistanceMeters(rightStart, rightJunction) <= 20;
     const sourceFeaturesMeet = connection.screenDistancePixels <= 2 && connection.geographicDistanceMeters <= 1;
 
     if (!nearExistingEnds || !sourceFeaturesMeet) {
@@ -2566,8 +2546,8 @@ export class TrackBuilderController {
         left: left.id,
         right: right.id,
         connection,
-        leftEndpointDistanceMeters: DistanceCalculator.haversineDistanceMeters(leftEnd[1], leftEnd[0], leftJunction[1], leftJunction[0]),
-        rightEndpointDistanceMeters: DistanceCalculator.haversineDistanceMeters(rightStart[1], rightStart[0], rightJunction[1], rightJunction[0]),
+        leftEndpointDistanceMeters: geographicDistanceMeters(leftEnd, leftJunction),
+        rightEndpointDistanceMeters: geographicDistanceMeters(rightStart, rightJunction),
       });
 
       return disconnected();
@@ -2715,10 +2695,7 @@ export class TrackBuilderController {
         connection,
         connectionCoordinate,
         screenDistancePixels: Math.hypot(endpointPoint.x - connectionPoint.x, endpointPoint.y - connectionPoint.y),
-        geographicDistanceMeters: DistanceCalculator.haversineDistanceMeters(
-          endpoint.coordinate[1], endpoint.coordinate[0],
-          connectionCoordinate[1], connectionCoordinate[0],
-        ),
+        geographicDistanceMeters: geographicDistanceMeters(endpoint.coordinate, connectionCoordinate),
       };
     });
     const selected = chooseTrackEndpointContinuation(
@@ -2828,7 +2805,7 @@ export class TrackBuilderController {
           };
         }
 
-        const distanceMeters = DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], target[1], target[0]);
+        const distanceMeters = geographicDistanceMeters(coordinate, target);
         const alignmentCosine = (tangentX * dx + tangentY * dy) / (tangentLength * targetLength);
 
         if (!shouldBridgeNearbyTrackEndpoint(distanceMeters, alignmentCosine)) continue;
@@ -2878,28 +2855,15 @@ export class TrackBuilderController {
 
   private commitAddedSection(added: ClippedAddedSection): void {
     const sections = getTrackBuilderHistory(this.key).draft.sections;
-    const startIndex = added.startContact ? sections.findIndex(section => section.id === added.startContact!.section.id) : -1;
-    const endIndex = added.endContact ? sections.findIndex(section => section.id === added.endContact!.section.id) : -1;
-    const startsAtLeftEnd = startIndex >= 0 && DistanceCalculator.haversineDistanceMeters(
-      added.startContact!.coordinate[1], added.startContact!.coordinate[0],
-      sections[startIndex].coordinates[sections[startIndex].coordinates.length - 1][1], sections[startIndex].coordinates[sections[startIndex].coordinates.length - 1][0],
-    ) <= 1;
-    const endsAtRightStart = endIndex >= 0 && DistanceCalculator.haversineDistanceMeters(
-      added.endContact!.coordinate[1], added.endContact!.coordinate[0],
-      sections[endIndex].coordinates[0][1], sections[endIndex].coordinates[0][0],
-    ) <= 1;
+    const insertion = insertBetweenSections(sections, [added.section], added.startContact, added.endContact);
 
-    if (startsAtLeftEnd && endsAtRightStart && endIndex === startIndex + 1) {
-      const next = [...sections];
-
-      next.splice(endIndex, 0, { ...added.section, breakBefore: false });
-      next[endIndex + 1] = { ...next[endIndex + 1], breakBefore: false };
-      replaceTrackBuilderSections(this.key, next);
+    if (insertion) {
+      replaceTrackBuilderSections(this.key, insertion.sections);
       logger.scope('TrackBuilder').debug('added feature inserted between adjacent draft sections', {
         draftKey: this.key,
-        leftSectionId: sections[startIndex].id,
+        leftSectionId: insertion.leftId,
         addedSectionId: added.section.id,
-        rightSectionId: sections[endIndex].id,
+        rightSectionId: insertion.rightId,
       });
 
       return;
@@ -2911,8 +2875,8 @@ export class TrackBuilderController {
     const addedEnd = added.section.coordinates[added.section.coordinates.length - 1];
 
     if (routeStart) {
-      const startDistance = DistanceCalculator.haversineDistanceMeters(routeStart[1], routeStart[0], addedStart[1], addedStart[0]);
-      const endDistance = DistanceCalculator.haversineDistanceMeters(routeStart[1], routeStart[0], addedEnd[1], addedEnd[0]);
+      const startDistance = geographicDistanceMeters(routeStart, addedStart);
+      const endDistance = geographicDistanceMeters(routeStart, addedEnd);
 
       if (Math.min(startDistance, endDistance) <= CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) {
         const prepended = startDistance <= endDistance ? reverseTrackBuilderSection(added.section) : added.section;
@@ -2932,10 +2896,7 @@ export class TrackBuilderController {
     const previousCoordinates = sections[sections.length - 1]?.coordinates;
     const previousEnd = previousCoordinates?.[previousCoordinates.length - 1];
 
-    if (previousEnd && DistanceCalculator.haversineDistanceMeters(
-      previousEnd[1], previousEnd[0],
-      added.section.coordinates[0][1], added.section.coordinates[0][0],
-    ) > CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) {
+    if (previousEnd && geographicDistanceMeters(previousEnd, added.section.coordinates[0]) > CONTIGUOUS_MAX_GEOGRAPHIC_DISTANCE_METERS) {
       this.startNewPiece([added.section], 'feature');
 
       return;
@@ -3000,7 +2961,7 @@ export class TrackBuilderController {
         position,
         coordinate: projected,
         screenDistancePixels: Math.hypot(point.x - projectedPoint.x, point.y - projectedPoint.y),
-        geographicDistanceMeters: DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], projected[1], projected[0]),
+        geographicDistanceMeters: geographicDistanceMeters(coordinate, projected),
       };
 
       if (candidate.screenDistancePixels > ADD_OVERLAP_MAX_SCREEN_DISTANCE_PIXELS
@@ -3042,7 +3003,7 @@ export class TrackBuilderController {
         a: aPosition,
         b: bPosition,
         screenDistancePixels: Math.hypot(aPoint.x - bPoint.x, aPoint.y - bPoint.y),
-        geographicDistanceMeters: DistanceCalculator.haversineDistanceMeters(aCoordinate[1], aCoordinate[0], bCoordinate[1], bCoordinate[0]),
+        geographicDistanceMeters: geographicDistanceMeters(aCoordinate, bCoordinate),
       };
 
       if (!best || candidate.screenDistancePixels < best.screenDistancePixels) best = candidate;
@@ -3103,7 +3064,7 @@ export class TrackBuilderController {
     return {
       position,
       screenDistancePixels: Math.hypot(point.x - projectedPoint.x, point.y - projectedPoint.y),
-      geographicDistanceMeters: DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], projected[1], projected[0]),
+      geographicDistanceMeters: geographicDistanceMeters(coordinate, projected),
     };
   }
 
@@ -3144,7 +3105,7 @@ export class TrackBuilderController {
 
         return [point.x, point.y];
       },
-      (a, b) => DistanceCalculator.haversineDistanceMeters(a[1], a[0], b[1], b[0]),
+      geographicDistanceMeters,
       JUNCTION_MAX_SCREEN_DISTANCE_PIXELS,
       JUNCTION_MAX_GEOGRAPHIC_DISTANCE_METERS,
       this.options.config.respectGradeSeparation,
@@ -3175,7 +3136,7 @@ export class TrackBuilderController {
       const anchorPoint = this.options.map.project(mapLngLat(anchor));
       const junctionPoint = this.options.map.project(mapLngLat(sourceJunction));
       const anchorScreenDistance = Math.hypot(anchorPoint.x - junctionPoint.x, anchorPoint.y - junctionPoint.y);
-      const anchorGeographicDistance = DistanceCalculator.haversineDistanceMeters(anchor[1], anchor[0], sourceJunction[1], sourceJunction[0]);
+      const anchorGeographicDistance = geographicDistanceMeters(anchor, sourceJunction);
 
       if (anchorScreenDistance <= JUNCTION_MAX_SCREEN_DISTANCE_PIXELS
         && anchorGeographicDistance <= JUNCTION_MAX_GEOGRAPHIC_DISTANCE_METERS) {
@@ -3743,7 +3704,7 @@ export class TrackBuilderController {
       const startPoint = this.options.map.project(mapLngLat(coordinates[0]));
       const anchorPoint = this.options.map.project(mapLngLat(anchor));
       const shouldSnap = Math.hypot(startPoint.x - anchorPoint.x, startPoint.y - anchorPoint.y) <= 14
-        && DistanceCalculator.haversineDistanceMeters(coordinates[0][1], coordinates[0][0], anchor[1], anchor[0]) <= 5;
+        && geographicDistanceMeters(coordinates[0], anchor) <= 5;
 
       if (logResolution) {
         logger.scope('TrackBuilder').debug('trace run resolved', {
@@ -3756,7 +3717,7 @@ export class TrackBuilderController {
           orientedEnd: coordinates[coordinates.length - 1],
           anchor,
           screenDistancePixels: Math.hypot(startPoint.x - anchorPoint.x, startPoint.y - anchorPoint.y),
-          geographicDistanceMeters: DistanceCalculator.haversineDistanceMeters(coordinates[0][1], coordinates[0][0], anchor[1], anchor[0]),
+          geographicDistanceMeters: geographicDistanceMeters(coordinates[0], anchor),
           snapped: shouldSnap,
         });
       }
@@ -3784,7 +3745,7 @@ export class TrackBuilderController {
         const projected = this.options.map.project(mapLngLat(candidate));
         const distance = Math.hypot(point.x - projected.x, point.y - projected.y);
 
-        if (distance <= 14 && DistanceCalculator.haversineDistanceMeters(coordinate[1], coordinate[0], candidate[1], candidate[0]) <= 5 && (!best || distance < best.distance)) {
+        if (distance <= 14 && geographicDistanceMeters(coordinate, candidate) <= 5 && (!best || distance < best.distance)) {
           best = { coordinate: candidate, distance };
         }
       }
@@ -3987,6 +3948,7 @@ export class TrackBuilderController {
   }
 
   private async loadConfiguredTracks(trackSettings: readonly string[]): Promise<void> {
+    const history = getTrackBuilderHistory(this.key);
     try {
       const loader = this.options.trackLoader;
 
@@ -4006,7 +3968,7 @@ export class TrackBuilderController {
         tracks.push(await loader.loadTrackFromPath(trackSetting, this.options.source.path ?? '', { skipCache: true, preserveGpx: true }));
       }
 
-      if (this.destroyed) return;
+      if (this.destroyed || history !== getTrackBuilderHistory(this.key)) return;
       const sections = tracks.flatMap((track, trackIndex) =>
         trackDataToTrackBuilderSections(track).map((section, sectionIndex) => ({
           ...section,
@@ -4040,8 +4002,11 @@ export class TrackBuilderController {
     } catch (error) {
       const message = getErrorMessage(error);
 
-      if (!this.destroyed) {
+      if (!this.destroyed && history === getTrackBuilderHistory(this.key)) {
         this.status.setText('Track failed to load');
+        createRetryButton(this.status, () => {
+          if (!this.destroyed) return this.loadConfiguredTracks(trackSettings);
+        });
         this.status.setAttribute('title', message);
       }
 
@@ -4089,5 +4054,5 @@ function configuredTrackName(trackSetting: string): string {
   const link = unquoted.match(/^\[\[([^\]|]+)(?:\|[^\]]+)?\]\]$/)?.[1] ?? unquoted;
   const basename = link.split('/').pop() ?? link;
 
-  return basename.replace(/\.(?:md|gpx|csv|geojson|json)$/i, '') || 'Places track';
+  return basename.replace(TRACK_FILE_EXTENSION_PATTERN, '').replace(/\.md$/i, '') || 'Places track';
 }

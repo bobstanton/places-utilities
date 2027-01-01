@@ -23,16 +23,16 @@ export const linkedPages: string[] = ["Morning Run - Monday","Steamtown Evening 
  * @param _ctx - Render context with code highlighting and dynamic content handlers
  */
 export function render(container: HTMLElement, _ctx: RenderContext): void {
-  container.createEl('h1', { cls: 'places-utilities-help-heading places-utilities-help-h1', text: "Track builder" });
-  const para = container.createEl('p', { cls: 'places-utilities-help-paragraph' });
+  container.createEl('h1', { cls: 'places-help-heading places-help-h1', text: "Track builder" });
+  const para = container.createEl('p', { cls: 'places-help-paragraph' });
   para.appendText("Add ");
-  para.createEl('code', { cls: 'places-utilities-help-code', text: "tools.trackbuilder" });
+  para.createEl('code', { cls: 'places-help-code', text: "tools.trackbuilder" });
   para.appendText(" to a ");
-  para.createEl('code', { cls: 'places-utilities-help-code', text: "places" });
+  para.createEl('code', { cls: 'places-help-code', text: "places" });
   para.appendText(" map to edit or create tracks.");
-  container.createEl('h2', { cls: 'places-utilities-help-heading places-utilities-help-h2', text: "Basic usage" });
+  container.createEl('h2', { cls: 'places-help-heading places-help-h2', text: "Basic usage" });
   const codeBlock = container.createEl('pre', { cls: 'HyperMD-codeblock HyperMD-codeblock-bg display-only' });
-  codeBlock.createSpan({ cls: 'places-utilities-help-fence cm-formatting', text: "```places\n" });
+  codeBlock.createSpan({ cls: 'places-help-fence cm-formatting', text: "```places\n" });
   const code = codeBlock.createEl('code');
   code.createSpan({ cls: "token keyword", text: "query" });
   code.createSpan({ cls: "token punctuation", text: ":" });
@@ -73,13 +73,13 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   code.appendText(" ");
   const token1 = code.createSpan({ cls: "token string" });
   token1.appendText("Weekend route");
-  codeBlock.createSpan({ cls: 'places-utilities-help-fence cm-formatting', text: "\n```" });
-  const para1 = container.createEl('p', { cls: 'places-utilities-help-paragraph' });
-  para1.createEl('code', { cls: 'places-utilities-help-code', text: "tracks" });
+  codeBlock.createSpan({ cls: 'places-help-fence cm-formatting', text: "\n```" });
+  const para1 = container.createEl('p', { cls: 'places-help-paragraph' });
+  para1.createEl('code', { cls: 'places-help-code', text: "tracks" });
   para1.appendText(" is a YAML list of track-note wiki-links or vault file paths. Tracks are loaded in the order written.");
-  container.createEl('h2', { cls: 'places-utilities-help-heading places-utilities-help-h2', text: "Settings" });
-  const tableWrapper = container.createDiv({ cls: 'places-utilities-help-table-wrapper' });
-  const table = tableWrapper.createEl('table', { cls: 'places-utilities-help-table' });
+  container.createEl('h2', { cls: 'places-help-heading places-help-h2', text: "Settings" });
+  const tableWrapper = container.createDiv({ cls: 'places-help-table-wrapper' });
+  const table = tableWrapper.createEl('table', { cls: 'places-help-table' });
   const thead = table.createEl('thead');
   const row = thead.createEl('tr');
   row.createEl('th', { text: "Setting" });
@@ -90,9 +90,9 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   row1.createEl('td', { text: "tracks" });
   row1.createEl('td', { text: "Ordered list of track notes or files" });
   const td = row1.createEl('td');
-  td.createEl('code', { cls: 'places-utilities-help-code', text: "tracks:" });
+  td.createEl('code', { cls: 'places-help-code', text: "tracks:" });
   td.createEl('br');
-  td.createEl('code', { cls: 'places-utilities-help-code', text: "  - \"[[Morning Run - Monday]]\"" });
+  td.createEl('code', { cls: 'places-help-code', text: "  - \"[[Morning Run - Monday]]\"" });
   const row2 = tbody.createEl('tr');
   row2.createEl('td', { text: "id" });
   row2.createEl('td', { text: "Session identity for the draft" });
@@ -109,7 +109,7 @@ export function render(container: HTMLElement, _ctx: RenderContext): void {
   row5.createEl('td', { text: "respectGradeSeparation" });
   row5.createEl('td', { text: "Keep bridges, tunnels, layers, and levels separate" });
   const td1 = row5.createEl('td');
-  td1.createEl('strong', { cls: 'places-utilities-help-bold', text: "false" });
+  td1.createEl('strong', { cls: 'places-help-bold', text: "false" });
   const row6 = tbody.createEl('tr');
   row6.createEl('td', { text: "selectableLayers" });
   row6.createEl('td', { text: "List of rendered layer or source-layer names" });

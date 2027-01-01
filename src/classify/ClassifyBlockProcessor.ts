@@ -465,7 +465,7 @@ export class ClassifyBlockProcessor {
 
     if (!targetFile) {
       button.disabled = true;
-      button.title = "Renaming is only available for markdown track notes";
+      button.title = "Renaming is only available for Markdown track notes";
 
       return button;
     }

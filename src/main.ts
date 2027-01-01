@@ -12,9 +12,6 @@ import * as playbackHelp from './generated-help/playback-help.generated';
 import { ALL_CODE_BLOCK_DEFINITIONS, ALL_HIGHLIGHT_CONFIGS } from './CodeBlockDefinitions';
 import { createTrackBuilderMapTool } from './track-builder/TrackBuilderMapTool';
 import { trackPlaybackMapTool } from './playback/TrackPlaybackMapTool';
-import "places-shared/block-styles.css";
-import "places-shared/error-styles.css";
-import "places-shared/loading-styles.css";
 import "./styles.css";
 import "./generated-help/styles.generated.css";
 

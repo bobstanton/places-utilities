@@ -57,13 +57,13 @@ class OverpassRateLimiterClass {
   private readonly resultsByQuery = new Map<string, { promise: Promise<unknown>; expiresAt: number }>();
   private static readonly RESULT_TTL_MS = 10 * 60_000;
 
-  async request<T>(query: string, origin?: ApiUsageOrigin): Promise<T> {
+  async request(query: string, origin?: ApiUsageOrigin): Promise<unknown> {
     const cached = this.resultsByQuery.get(query);
 
     if (cached && cached.expiresAt > Date.now()) {
       usageRecorder?.record({ ...OVERPASS_USAGE, success: true, durationMs: 0, cached: true, ...(origin ? { origin } : {}) });
 
-      return cached.promise as Promise<T>;
+      return cached.promise;
     }
 
     const promise = new Promise((resolve, reject) => {
@@ -85,7 +85,7 @@ class OverpassRateLimiterClass {
       if (this.resultsByQuery.get(query)?.promise === promise) this.resultsByQuery.delete(query);
     });
 
-    return promise as Promise<T>;
+    return promise;
   }
 
   private async processQueue(): Promise<void> {
@@ -137,7 +137,9 @@ class OverpassRateLimiterClass {
 
       if (response.status === 429) {
         if (attempt < this.maxRetries) {
-          const delay = this.retryDelayMs * (attempt + 1);
+          const header = Object.entries(response.headers ?? {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+          const retry = header && /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header ?? "") - Date.now();
+          const delay = Number.isFinite(retry) && retry > 0 ? retry : this.retryDelayMs * (attempt + 1);
 
           logger.warn(`Overpass rate limited, retrying in ${delay}ms (attempt ${attempt + 1}/${this.maxRetries})`);
           await sleep(delay);

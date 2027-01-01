@@ -1,5 +1,5 @@
 import { Coordinate, DistanceCalculator } from "places-shared/geo";
-import { logger as rootLogger } from "places-shared/utils";
+import { isRecord, isFiniteNumber, isOneOf, isText, logger as rootLogger } from "places-shared/utils";
 import { CandidateKind, DiscoveredFeature } from "./ClassifyTypes";
 import { OverpassRateLimiter } from "./OverpassRateLimiter";
 import type { ApiUsageOrigin } from "places-shared/services";
@@ -21,8 +21,13 @@ interface OverpassElement {
   center?: { lat: number; lon: number };
 }
 
-interface OverpassResponse {
-  elements?: OverpassElement[];
+function isOverpassElement(value: unknown): value is OverpassElement {
+  if (!isRecord(value) || !isOneOf(['node', 'way', 'relation', 'area'], value.type) || !isFiniteNumber(value.id)) return false;
+  const { tags, lat, lon, center } = value;
+
+  return (tags === undefined || (isRecord(tags) && Object.values(tags).every(isText)))
+    && (lat === undefined || isFiniteNumber(lat)) && (lon === undefined || isFiniteNumber(lon))
+    && (center === undefined || (isRecord(center) && isFiniteNumber(center.lat) && isFiniteNumber(center.lon)));
 }
 
 export class OverpassTrackService {
@@ -31,12 +36,15 @@ export class OverpassTrackService {
 
     const corridorLine = resampleForCorridor(coordinates);
     const query = buildTrackContextQuery(corridorLine, radiusMeters, containmentPoints);
-    const data = await OverpassRateLimiter.request<OverpassResponse>(query, origin);
+    const data = await OverpassRateLimiter.request(query, origin);
+    if (!isRecord(data) || !Array.isArray(data.elements) || !data.elements.every(isOverpassElement)) {
+      throw new Error('Invalid Overpass response.');
+    }
 
     const corridor: DiscoveredFeature[] = [];
     const containing: DiscoveredFeature[] = [];
 
-    for (const element of data.elements ?? []) {
+    for (const element of data.elements) {
       if (element.type === 'area') {
         const name = element.tags?.name;
         const kind = categorizeTags(element.tags ?? {});
